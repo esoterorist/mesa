@@ -334,7 +334,7 @@ int gIgnore=-1;bool gNoT=false;int gMask=-1;   // v12: bit i set = object i can 
 float gDepth=1e5;   // primary hit distance (live frames store it for reprojection)
 int ZERO=0;
 /* v17 live reflections: march steps over the height cache */
-#define RSTEPS 16
+#define RSTEPS 22
 float gT0=0.;
 #ifdef LITE
 #define MAXB 1
@@ -779,7 +779,7 @@ vec4 airLite(vec3 ro,vec3 rd,float t){
    reflections up and down far more than sideways. */
 vec3 liveRefl(vec3 ro,vec3 rd,float rough){
 #ifndef LITE
-  return sky(rd,false)*mix(0.35,1.,smoothstep(-0.15,0.05,rd.y));   /* the refining program traces for real; this is only what a mirror seen in a mirror reflects */
+  return mix(uWaterOn==1?uWaterCol*(ambient()*0.7+uSunCol*0.25)+uHorizon*0.06:uHorizon*0.3,sky(rd,false),smoothstep(-0.12,0.04,rd.y));   /* the refining program traces for real; this is only what a mirror seen in a mirror reflects */
 #else
   if(uFx.w==0)return sky(rd,false);
   bool wat=rough<0.;float w=max(wat?-rough:0.32*rough,0.004);
@@ -801,9 +801,9 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
         float a0=pt,a1=t,d0=pd,d1=d;
         for(int j=ZERO;j<2;j++){float m=mix(a0,a1,clamp(d0/(d0-d1),0.08,0.92));vec3 pm=ro+rd*m;float dm=pm.y-bakedH(pm.xz);if(dm<0.){a1=m;d1=dm;}else{a0=m;d0=dm;}}
         tt=mix(a0,a1,d0/(d0-d1));}
-      if(a<-w)break;
-      pt=t;pd=max(d,1e-3);t+=max(d*0.6,t*(0.22+0.03*float(i))+0.4);}
-    cov=wat?smoothstep(w*0.35,-w*0.35,amin)*(1.-smoothstep(0.5,0.62,rd.y)):in0?1.:0.;cov=smoothstep(0.03,0.97,cov);   /* (few pixels need both sides) */
+      if(a<-1.4*w)break;
+      pt=t;pd=max(d,1e-3);t+=max(d*0.6,t*(0.25+0.02*float(i))+0.4);   /* reaches ~10 km at grazing angles; steeper rays leave at uMaxH long before */}
+    cov=wat?smoothstep(w*1.4,-w*1.4,amin)*(1.-smoothstep(0.5,0.62,rd.y)):in0?1.:0.;cov=smoothstep(0.03,0.97,cov);   /* (few pixels need both sides) */
   }
   /* the screen's colours carry the air from the eye to that spot; the stretch from the eye to here is added again by
      render(), so it is taken out first */
@@ -814,11 +814,11 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
     int kd=s==1?0:to<tp?(oi>=0?1:3):tp<1e8?2:3;
     float tc=uCloudHeight/max(rd.y,1e-4);   /* sky: aim at the cloud layer, so clouds get the right parallax */
     float th=kd==0?tt:kd==1?to:kd==2?tp:min(tc,9e4);vec3 q=ro+rd*th;float h0=0.;if(kd==0){h0=bakedH(q.xz);q.y=min(q.y,h0);}
-    vec3 hc=vec3(0);float hw=0.;   /* (water in a mirror: never from the screen, it looks nothing like that from down there) */
-    if(uHistOn==1&&kd!=2){vec3 v=q-uPrevPos;vec3 l=v*uPrevMat;
+    vec3 hc=vec3(0);float hw=0.;   /* (water in a mirror: never from the screen, it looks nothing like that from down there; nor where things touch: the pixel would feed on itself) */
+    if(uHistOn==1&&kd!=2&&!(kd==1&&to<1.5)){vec3 v=q-uPrevPos;vec3 l=v*uPrevMat;
       if(l.z>0.05){vec2 hp=(l.xy/(l.z*uPrevTf)*uHistRes.y+uHistRes)*0.5;vec2 em=min(hp,uHistRes-hp);float ed=smoothstep(1.,0.06*uHistRes.y,min(em.x,em.y));
         if(ed>0.){float de=length(v);vec2 ts=1./vec2(textureSize(uPrev,0));
-          vec2 o=(wat?vec2(0,1):vec2(0.6,0.8))*w*uHistRes.y*0.5/uPrevTf*1.5;float ws=0.,gc=0.;
+          vec2 o=(wat?vec2(0,1):vec2(0.6,0.8))*w*uHistRes.y*0.5/uPrevTf;float ws=0.,gc=0.;
           bool one=dot(o,o)<0.6;   /* smear below a pixel: the centre tap alone */
           for(int j=ZERO;j<3;j++){if(one&&j!=1)continue;float fj=float(j-1);vec4 h=textureLod(uPrev,clamp(hp+o*fj,vec2(0.5),uHistRes-0.5)*ts,0.);
             float tol=de*(j==1?0.05:0.3)+1.5;
@@ -947,7 +947,7 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
       vec2 gs=g+xg;float c1=dot(gs,rd.xz)-rd.y;if(c1<0.01)gs+=rd.xz*(0.01-c1)/max(dot(rd.xz,rd.xz),1e-4);
       vec3 nw=normalize(vec3(-gs.x,1.,-gs.y));
       float F=0.02+0.98*pow(1.-clamp(dot(nw,-rd),0.,1.),5.);
-      float sunY=clamp(uSunDir.y,0.,1.),wsh=1.;if(uShadOn==1)wsh=clamp(1.+(uWaterLevel-shadSample(pw.xz).x)/(1.+0.004*tw),0.,1.);
+      float sunY=clamp(uSunDir.y,0.,1.),wsh=1.;if(uShadOn==1){vec2 ss=shadSample(pw.xz);wsh=max(ss.y,clamp(1.+(uWaterLevel-ss.x)/(1.+0.004*tw),0.,1.));}   /* (the larger: far, coarse texels mix the shore into small ponds) */
       vec3 deep=uWaterCol*(ambient()*0.55+uSunCol*sunY*0.35*(0.3+0.7*wsh));
       vec3 under=deep;
       if(hit){vec3 alb=mix(uCRock2,SANDC,0.6);bool ob=h.y>0.5;if(ob){vec4 C=uObjC[int(h.y+0.5)-1];alb=C.rgb*(C.w>1.5&&C.w<3.5?0.05:0.3);}   /* underwater ground is sand (what terrainAlbedo gave there), wet; objects keep their colour */
