@@ -265,6 +265,13 @@ body.noui #bar,body.noui #panel,body.noui #dots,body.noui #ring,body.noui #gizmo
   - Live-frame reprojection (v13): checkerboard rendering (El Mansouri, "Rendering Rainbow Six Siege", GDC 2016) and
       reprojection of the previous frame by depth with neighbourhood colour clamping (Karis, "High Quality Temporal
       Supersampling", SIGGRAPH 2014). Own code.
+  - Water (v17): own code. Directional waves with sharpened crests h = exp(sin(x) - 1) that drag each other, as popularised
+      by the "Seascape"/"Very fast procedural ocean" family of shaders (afl_ext, MIT) and trochoidal wave sums (GPU Gems ch. 1);
+      slope variance lost to pixel filtering kept as roughness (Olano & Baker, "LEAN Mapping", I3D 2010; Bruneton et al.,
+      "Real-time Realistic Ocean Lighting", EGF 2010); sun glitter from the slope distribution (Cox & Munk, JOSA 1954);
+      facets drawn in proportion to their visibility by mirroring the slope (Heitz & d'Eon, EGSR 2014).
+  - Live reflections (v17): own code; screen-space reflections from the previous frame (Stachowiak, "Stochastic Screen-Space
+      Reflections", SIGGRAPH 2015; McGuire & Mara, JCGT 2014) with the hit found on the height cache instead of the depth buffer.
 */
 {
 'use strict';
@@ -343,6 +350,8 @@ int gIgnore=-1;bool gNoT=false;int gMask=-1;   // v12: bit i set = object i can 
 float gDepth=1e5;   // primary hit distance (live frames store it for reprojection)
 int ZERO=0;
 float gSoft=0.;   // v17: roughness of the surface this ray bounced off; blurs highlights it finds (path regularisation: no fireflies)
+/* v17 live reflections: march steps over the height cache */
+#define RSTEPS 22
 float gT0=0.;
 #ifdef LITE
 #define MAXB 1
@@ -832,7 +841,8 @@ vec3 terrainAlbedo(vec3 p,vec3 n,out float spec){
   float wc=wood*smoothstep(0.5,0.66,vs+0.06*nz+0.1*damp);
   ground=mix(ground,uCLow*vec3(0.3,0.42,0.38)*(0.8+0.3*nz2+0.15*nz3),wc/max(max(g,wc),1e-3)*0.9);
   vec3 col=mix(rock,ground,max(g,wc)*uGrass);
-  if(uWaterOn==1){float sand=1.-smoothstep(0.5,4.+2.*nz,p.y-uWaterLevel);col=mix(col,mix(uCRock2,SANDC,0.6),sand*smoothstep(0.55,0.8,slope));}
+  if(uWaterOn==1){float sand=1.-smoothstep(0.5,4.+2.*nz,p.y-uWaterLevel);col=mix(col,mix(uCRock2,SANDC,0.6),sand*smoothstep(0.55,0.8,slope));
+    col*=1.-0.35*(1.-smoothstep(0.15,1.1+0.5*nz,p.y-uWaterLevel));}   /* v17: wet rim just above the water */
   float sn=smoothstep(uSnowLine-0.05,uSnowLine+0.03,hrel+0.07*nz+0.12*(slope-0.75)+0.06*hol+0.03*pm)*smoothstep(0.5,0.7,mix(slope,vs,0.5)+0.05*nz2+0.08*max(hol,0.));
   col=mix(col,uCSnow*(0.97+0.03*nz2),sn);
   /* spec (v17) = gloss of the ground, 0 dry ... 1 wet: a wet band along the shore, damp hollows a little, packed snow a broad sheen */
@@ -934,7 +944,101 @@ float glassExit(int i,vec3 p,vec3 d,out vec3 n){
   n.xz=n.xz*M;n=normalize(n);return max(l,0.);
 }
 /* ===== v17 seam: what a reflected ray sees in LIVE frames (one call site in render(); owner: reflections) ===== */
-vec3 liveRefl(vec3 ro,vec3 rd,float rough){return sky(rd,false);}
+/* fogParams' haze and height fog without the shafts and the sun's halo: a handful of operations (t > 1e8 = sky) */
+vec4 airLite(vec3 ro,vec3 rd,float t){
+  float hz=t>1e8?0.:1.-exp(-min(t,15000.)*uHaze*0.00016);vec4 r=vec4(uHorizon*hz,1.-hz);
+  if(uFogDensity>0.001){t=min(t,40000.);float b=1./max(uFogHeight,1.),k=rd.y*b,f=uFogDensity*0.006*exp(-max((ro.y-uWaterLevel*float(uWaterOn))*b,-20.));
+    f*=abs(k*t)<1e-3?t:(1.-exp(min(-k*t,60.)))/k;f=1.-exp(-max(f,0.));r=vec4(mix(r.xyz,uFogCol*(0.12+0.7*uSunLvl),f),r.w*(1.-f));}
+  return r;}
+/* Hybrid trace: a short march over the height cache (plus the objects whose bounds the ray crosses) finds WHAT the ray
+   sees; its COLOUR comes from the previous live frame where that spot was on screen (depth agrees), else from a cheap
+   flat shade under the same sun, haze and fog. The spread of the reflection softens silhouettes (closest approach of the
+   ray to the ground, as in cone-traced soft shadows) and smears the lookup: no noise, so moving frames stay calm.
+   rough >= 0: material roughness. rough < 0: water, -rough = the vertical spread (std, radians): waves smear
+   reflections up and down far more than sideways. */
+vec3 liveRefl(vec3 ro,vec3 rd,float rough){
+#ifndef LITE
+  return mix(uWaterOn==1?uWaterCol*(ambient()*0.7+uSunCol*0.25)+uHorizon*0.06:uHorizon*0.3,sky(rd,false),smoothstep(-0.12,0.04,rd.y));   /* the refining program traces for real; this is only what a mirror seen in a mirror reflects */
+#else
+  if(uFx.w==0)return sky(rd,false);
+  bool wat=rough<0.;float w=max(wat?-rough:0.32*rough,0.004);
+  /* objects */
+  float to=1e9;int oi=-1;int msk=uObjCount>0?rayMask(ro,rd,0.):0;
+  if(msk!=0){gNoT=true;gMask=msk;float t=0.3;
+    for(int i=ZERO;i<18;i++){vec2 r=map(ro+rd*t,3);if(r.x<0.006*t+0.03){to=t;oi=int(r.y+0.5)-1;break;}t+=r.x;if(t>4000.)break;}
+    gNoT=false;gMask=-1;}
+  float tp=1e9;if(rd.y<-1e-3&&uWaterOn==1&&ro.y>uWaterLevel)tp=(uWaterLevel-ro.y)/rd.y;
+  /* ground: steps grow with distance and clearance; amin = smallest clearance angle, tt = where */
+  float cov=0.,tt=0.;
+  if(uBakeOn==1&&!(wat&&rd.y>0.62)){   /* water seen from this steep reflects ~3 %: sky only */
+    float tm=min(min(to,tp),14000.),t=(wat?1.5:0.4)+0.03*length(ro-uCamPos),amin=1e9,pt=0.,pd=1.;bool in0=false;
+    for(int i=ZERO;i<RSTEPS;i++){vec3 p=ro+rd*t;if(t>tm||(p.y>uMaxH&&rd.y>=0.))break;
+      float d=p.y-bakedH(p.xz),a=d/t;
+      if(a<amin){amin=a;if(!in0)tt=t;}
+      if(d<0.&&!in0){in0=true;
+        /* two false-position steps pin the crossing */
+        float a0=pt,a1=t,d0=pd,d1=d;
+        for(int j=ZERO;j<2;j++){float m=mix(a0,a1,clamp(d0/(d0-d1),0.08,0.92));vec3 pm=ro+rd*m;float dm=pm.y-bakedH(pm.xz);if(dm<0.){a1=m;d1=dm;}else{a0=m;d0=dm;}}
+        tt=mix(a0,a1,d0/(d0-d1));}
+      if(a<-1.4*w)break;
+      pt=t;pd=max(d,1e-3);t+=max(d*0.6,t*(0.25+0.02*float(i))+0.4);   /* reaches ~10 km at grazing angles; steeper rays leave at uMaxH long before */}
+    cov=wat?smoothstep(w*1.4,-w*1.4,amin)*(1.-smoothstep(0.5,0.62,rd.y)):in0?1.:0.;cov=smoothstep(0.03,0.97,cov);   /* (few pixels need both sides) */
+  }
+  /* the screen's colours carry the air from the eye to that spot; the stretch from the eye to here is added again by
+     render(), so it is taken out first */
+  vec4 a1=vec4(0,0,0,1);if(uHistOn==1){vec3 e=ro-uCamPos;float el=max(length(e),1e-3);a1=airLite(uCamPos,e/el,el);a1.w=max(a1.w,0.3);}
+  vec3 acc=vec3(0);
+  for(int s=ZERO;s<2;s++){   /* 0: what lies behind the ground's silhouette, 1: the ground */
+    float wt=s==0?1.-cov:cov;if(wt<0.004)continue;
+    int kd=s==1?0:to<tp?(oi>=0?1:3):tp<1e8?2:3;
+    float tc=uCloudHeight/max(rd.y,1e-4);   /* sky: aim at the cloud layer, so clouds get the right parallax */
+    float th=kd==0?tt:kd==1?to:kd==2?tp:min(tc,9e4);vec3 q=ro+rd*th;float h0=0.;if(kd==0){h0=bakedH(q.xz);q.y=min(q.y,h0);}
+    vec3 hc=vec3(0);float hw=0.;   /* (water in a mirror: never from the screen, it looks nothing like that from down there; nor where things touch: the pixel would feed on itself) */
+    if(uHistOn==1&&kd!=2&&!(kd==1&&to<1.5)){vec3 v=q-uPrevPos;vec3 l=v*uPrevMat;
+      if(l.z>0.05){vec2 hp=(l.xy/(l.z*uPrevTf)*uHistRes.y+uHistRes)*0.5;vec2 em=min(hp,uHistRes-hp);float ed=smoothstep(1.,0.06*uHistRes.y,min(em.x,em.y));
+        if(ed>0.){float de=length(v);vec2 ts=1./vec2(textureSize(uPrev,0));
+          vec2 o=(wat?vec2(0,1):vec2(0.6,0.8))*w*uHistRes.y*0.5/uPrevTf;float ws=0.,gc=0.;
+          bool one=dot(o,o)<0.6;   /* smear below a pixel: the centre tap alone */
+          for(int j=ZERO;j<3;j++){if(one&&j!=1)continue;float fj=float(j-1);vec4 h=textureLod(uPrev,clamp(hp+o*fj,vec2(0.5),uHistRes-0.5)*ts,0.);
+            float tol=de*(j==1?0.05:0.3)+1.5;
+            /* the centre must be the very spot; the smear may cross a skyline (that is what it is for) but not pick up things in front */
+            float g=j!=1&&wat&&kd!=1?0.25*step(min(de*0.6,600.),h.a):(one?1.:j==1?0.5:0.25)*(kd==3?step(3e4,h.a):1.-smoothstep(tol,tol*1.6,abs(h.a-de)));if(j==1)gc=g;
+            hc+=g*min(h.rgb,vec3(6.));ws+=g;}
+          if(ws>0.){hc=max(hc/ws-a1.xyz,0.)/a1.w;hw=ed*smoothstep(0.15,0.45,gc);}}}}
+    vec3 fc=vec3(0);
+    if(hw<0.99){
+      vec3 alb,n=vec3(0,1,0);float vis=1.;
+      if(kd==3||kd==2){vec3 sd=rd;if(kd==2)sd.y=-sd.y;fc=sky(sd,false);
+        if(uCloudCover>0.01&&sd.y>0.01){   /* the cloud layer from 3 octaves; light from the noise's own slope */
+          vec2 cq=(q.xz)*0.0011/uCloudSize+vec2(5.3,1.7);if(kd==2)cq+=sd.xz*(uCloudHeight/sd.y)*0.0011/uCloudSize;
+          vec3 f=vec3(0);float b=0.5;for(int i=ZERO;i<3;i++){f+=b*noised(cq);cq=M2*cq*2.02;b*=0.5;}
+          float thr=mix(0.95,0.15,uCloudCover),wd=mix(0.02,0.45,uCloudSoft)+w;float cc=smoothstep(thr-w*0.5,thr-w*0.5+wd,f.x*0.75+0.5);
+          vec3 am=ambient();float lt=1.-clamp(0.45-0.25*cc,0.,1.)*0.85;
+          vec3 cl=mix(am*0.7*(1.-uCloudDark*0.75)+uSunCol*0.05,uSunCol*1.1+am*0.55,lt)*mix(1.,0.45,uCloudDark*smoothstep(0.4,1.,cc));
+          float tcl=uCloudHeight/sd.y;cl=mix(cl,uHorizon,1.-exp(-tcl*uHaze*0.00007));
+          fc=mix(fc,cl,cc*exp(-tcl*0.000035)*smoothstep(0.,0.06,sd.y));}
+        if(kd==2){float F=(0.02+0.98*pow(1.-clamp(sd.y+0.04,0.,1.),5.))*smoothstep(0.,4.,tp);fc=mix(uWaterCol*(ambient()*0.55+uSunCol*clamp(uSunDir.y,0.,1.)*0.35),fc,F);}
+      }else{
+        if(kd==0){float e=max(2.,0.006*length(q-uCamPos));n=normalize(vec3(h0-bakedH(q.xz+vec2(e,0)),e,h0-bakedH(q.xz+vec2(0,e))));
+          /* the ground's palette at a glance: rock, plant cover on gentle slopes, sand by the water, snow up high */
+          float hr=q.y/max(uTHeight,1.);alb=mix(mix(uCRock,uCRock2,0.45)*0.9,uCLow*vec3(0.8,0.78,0.7),smoothstep(0.62,0.9,n.y)*uGrass*0.8);
+          if(uWaterOn==1)alb=mix(alb,mix(uCRock2,SANDC,0.6),(1.-smoothstep(0.5,4.,q.y-uWaterLevel))*smoothstep(0.55,0.8,n.y));
+          alb=mix(alb,uCSnow,smoothstep(uSnowLine-0.05,uSnowLine+0.03,hr+0.12*(n.y-0.75))*smoothstep(0.5,0.7,n.y));
+          if(uShadOn==1)vis=shadSample(q.xz).y;
+        }else{vec4 A=uObjA[oi],B=uObjB[oi];float c=cos(B.w),si=sin(B.w);vec3 u=q-A.xyz;u.xz=mat2(c,si,-si,c)*u.xz;vec3 r=max(B.xyz,0.01);u/=r;
+          if(int(A.w+.5)==1){vec3 au=abs(u);n=sign(u)*step(max(au.x,max(au.y,au.z)),au);}else n=u/r;
+          n=normalize(n);n.xz=mat2(c,-si,si,c)*n.xz;alb=uObjC[oi].rgb*0.7;
+          if(uShadOn==1)vis=clamp(1.+(q.y-shadSample(q.xz).x),0.,1.);}
+        fc=alb*(ambient()*(0.5+0.5*n.y)*0.95+uHorizon*0.04+uSunCol*clamp(dot(n,uSunDir),0.,1.)*vis*(1.-0.35*uCloudCover*float(uFx.y)));
+        if(kd==1){int mt=int(uObjC[oi].w+0.5);if(mt==2||mt==3){float ry=reflect(rd,n).y;fc=uObjC[oi].rgb*mix(uWaterOn==1?uWaterCol*0.6+uHorizon*0.15:uHorizon*0.4,mix(uHorizon,uZenith,1.-exp(-max(ry,0.)*6.5)),smoothstep(-0.05,0.05,ry));}}}
+      vec4 fa=airLite(ro,rd,kd==3?1e9:th);fc=fc*fa.w+fa.xyz;
+    }
+    else fc=hc;
+    acc+=wt*mix(fc,hc,hw);
+  }
+  return acc;
+#endif
+}
 vec3 surfBasic(vec3 p,vec3 n,vec3 rd,int id,float tcam,bool hq,int shSteps,out Mat m){
   m=getMat(id,p,n);
   float ao=calcAO(p,n,id);
@@ -980,10 +1084,27 @@ vec3 lightGlow(vec3 ro,vec3 rd,float tEnd){
     g+=c*(smoothstep(s,s*0.55,d)*0.9+0.04*exp(-d/(s*2.5+tl*0.004)));}
   return g;
 }
-vec3 waterNormal(vec2 x,float t){
-  vec2 p=x*0.045;vec3 a=noised(p);vec3 b=noised(M2*p*2.3+3.1);vec3 c=noised(M2*M2*p*5.3+7.7);
-  vec2 g=a.yz*0.5+b.yz*0.5+c.yz*0.35;g*=uWaves*0.18/(1.+t*0.0015);
-  return normalize(vec3(-g.x,1.,-g.y));
+/* v17 water: ten directional waves (24 m ... 0.5 m) with sharpened crests, h = exp(sin - 1), each dragging the next along
+   its slope; amplitude favours the wind and breathes in gust patches (calm and ruffled water, the bands seen on lakes).
+   Returns the slope of the surface averaged over the pixel's footprint (xy), and in z the slope variance the average
+   lost: waves too small for the pixel become roughness (as in LEAN / Toksvig filtering), never aliasing.
+   WTIME: time in seconds, a constant for now; it could become a uniform to set the waves moving. */
+const float WTIME=0.;
+vec3 waterNormal(vec2 x,vec3 rd,float t){
+  float pw=t*2.*tan(uFov*0.5)/uRes.y*max(uSub.x,1.);vec2 v=normalize(rd.xz+1e-5);float pa=pw/max(-rd.y,0.01);
+  float gf=1.-smoothstep(60.,240.,pa);
+  vec3 gu=noised(x*0.0062+vec2(3.7,9.1));
+  float gust=1.+0.75*gu.x*gf;
+  float A=0.03*uWaves*(0.45+0.55*uWaves)*gust;
+  vec2 g=vec2(0),q=x+gu.yz*5.,d=vec2(0.83,0.558);float k=0.262,rv=1e-6+A*A*0.03;const vec2 wind=vec2(0.83,0.558);
+  for(int i=ZERO;i<10;i++){
+    /* headings fan out around the wind, wider for the short waves (irregular on purpose: no grid) */
+    float fi=float(i),an=(fract(fi*0.618+0.13)-0.5)*(1.3+0.28*fi);float a=A*(1.-0.18*abs(an));d=mat2(cos(an),sin(an),-sin(an),cos(an))*wind;vec2 kk=k*vec2(dot(d,v)*pa,(d.x*v.y-d.y*v.x)*pw);
+    float f=exp(-dot(kk,kk)*(HQ?0.05:0.25));float ph=dot(d,q)*k+float(i)*1.7+WTIME*sqrt(9.81*k);
+    float e=exp(sin(ph)-1.)*cos(ph);
+    g+=d*(a*f*e);rv+=0.054*a*a*(1.-f*f);
+    q-=d*(e*f*0.35/k);k*=1.53;}
+  return vec3(g,rv);
 }
 vec3 render(vec3 ro,vec3 rd,bool hq){
   // one loop, so the heavy march/shade code is compiled only once (drivers inline every call)
@@ -991,22 +1112,41 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
   for(int b=ZERO;b<MAXB;b++){
     bool prim=b==0;bool hqp=hq&&prim;
     gMask=rayMask(ro,rd,0.);
-    vec2 h=march(ro,rd,30000.,prim?(hq?260:120):(hq?110:50),hqp,prim?gT0:0.);gMask=-1;
-    bool hit=h.y>-0.5;float th=hit?h.x:1e9;
     float tw=1e9;if(uWaterOn==1&&rd.y<0.&&ro.y>uWaterLevel+0.01)tw=(uWaterLevel-ro.y)/rd.y;
+    /* v17: below the surface the ray only needs to go as far as light gets through the water */
+    float tmx=min(30000.,tw+4.6/max(min(uWaterAbs.x,min(uWaterAbs.y,uWaterAbs.z)),1e-4));
+    vec2 h=march(ro,rd,tmx,prim?(hq?260:120):(hq?110:50),hqp,prim?gT0:0.);gMask=-1;
+    bool hit=h.y>-0.5;float th=hit?h.x:1e9;
     if(prim)gDepth=min(min(tw,th),1e5);
     vec3 col;float tEnd;bool cont=false;vec3 nro=ro,nrd=rd,nthr=vec3(0),rthr=vec3(0);float rrough=0.;   /* rthr: weight of the live-frame reflection */
     if(tw<th){
-      tEnd=tw;vec3 pw=ro+rd*tw;vec3 nw=waterNormal(pw.xz,tw);
+      tEnd=tw;vec3 pw=ro+rd*tw;vec3 ws=waterNormal(pw.xz,rd,tw);vec2 g=ws.xy;float s2=ws.z,sg=sqrt(s2);
+      /* facets are seen in proportion to how much they face the eye (c0 + dc): refining samples draw the unresolved
+         slope from exactly that (a normal deviate, mirrored when it would turn away); moving frames, and the
+         first still sample (so a stop starts clean, not grainy), use its mean */
+      float c0=max(dot(g,rd.xz)-rd.y,0.01);vec2 xg;
+      if(hq&&uSample>0){vec2 u=ldSample(6);xg=sg*sqrt(-2.*log(1.-0.999*u.x))*vec2(cos(u.y*6.2832),sin(u.y*6.2832));if(rnd()*2.*c0>c0+dot(xg,rd.xz))xg=-xg;}
+      else{float z=sg*length(rd.xz)/c0;xg=normalize(rd.xz+1e-5)*sg*z/sqrt(1.+0.64*z*z);}
+      vec2 gs=g+xg;float c1=dot(gs,rd.xz)-rd.y;if(c1<0.01)gs+=rd.xz*(0.01-c1)/max(dot(rd.xz,rd.xz),1e-4);
+      vec3 nw=normalize(vec3(-gs.x,1.,-gs.y));
       float F=0.02+0.98*pow(1.-clamp(dot(nw,-rd),0.,1.),5.);
-      vec3 wsun=uSunCol*(uFx.y==1?cloudSun(pw,uSunDir):1.);   /* v17: clouds shade the water and its glitter too */
-      vec3 deep=uWaterCol*(ambient()*0.55+wsun*clamp(uSunDir.y,0.,1.)*0.35);
+      float sunY=clamp(uSunDir.y,0.,1.),wsh=1.;if(uShadOn==1){vec2 ss=shadSample(pw.xz);wsh=max(ss.y,clamp(1.+(uWaterLevel-ss.x)/(1.+0.004*tw),0.,1.));}   /* (the larger: far, coarse texels mix the shore into small ponds) */
+      if(uFx.y==1)wsh*=cloudSun(pw,uSunDir);   /* clouds shade the water, its bed and its glitter: one map fetch */
+      vec3 deep=uWaterCol*(ambient()*0.55+uSunCol*sunY*0.35*(0.3+0.7*wsh));
       vec3 under=deep;
-      if(hit){vec3 pt=ro+rd*th;vec3 alb=mix(uCRock2,SANDC,0.6);   /* underwater ground is sand (what terrainAlbedo gave there) */
-        vec3 lit=alb*(ambient()*0.9+wsun*clamp(uSunDir.y,0.,1.)*0.9);vec3 ext=exp(-(th-tw)*uWaterAbs);under=lit*ext+deep*(1.-ext);}
-      nrd=reflect(rd,nw);nrd.y=abs(nrd.y);nro=pw+vec3(0,0.05,0);sunny=false;
-      col=under*(1.-F)+wsun*pow(clamp(dot(nrd,uSunDir),0.,1.),900.)*12.;
-      if(MAXB>1&&hq){nthr=vec3(F);cont=true;}else rthr=vec3(F);
+      if(hit){vec3 alb=mix(uCRock2,SANDC,0.6);bool ob=h.y>0.5;if(ob){vec4 C=uObjC[int(h.y+0.5)-1];alb=C.rgb*(C.w>1.5&&C.w<3.5?0.05:0.3);}   /* underwater ground is sand (what terrainAlbedo gave there), wet; objects keep their colour */
+        float dp=(th-tw)*max(-rd.y,0.);if(!ob)F*=smoothstep(0.,0.5,dp);   /* the thin film at the shore stops mirroring: no hard line */
+        vec3 lit=alb*mix(0.8,0.65,smoothstep(0.,0.5,dp))*(ambient()*0.9+uSunCol*sunY*0.9*wsh);vec3 ext=exp(-(th-tw)*uWaterAbs);under=lit*ext+deep*(1.-ext);}
+      nrd=reflect(rd,nw);nrd.y=abs(nrd.y)+0.002;nrd=normalize(nrd);nro=pw+vec3(0,0.05,0);sunny=false;
+      col=under*(1.-F);
+      /* sun glitter: the same slope distribution, evaluated for the facets that mirror the sun (Cox & Munk 1954) */
+      if(uSunDir.y>0.){vec3 hv=normalize(uSunDir-rd);float sv=s2+uDiscSize*uDiscSize*0.25+(hq?1e-4:2.5e-4);vec2 ds=-hv.xz/hv.y-g;
+        float gl=exp(-0.5*dot(ds,ds)/sv)/(8.*sv*max(c0,0.03+0.5*sqrt(sv)))*(0.02+0.98*pow(1.-clamp(dot(hv,-rd),0.,1.),5.))*wsh;
+        if(gl>0.001){
+          /* objects in the way of the sun, as ellipsoids: how close the ray passes to each, in its own radii */
+          if(uFx.x==1)for(int i=ZERO;i<uObjCount;i++){vec3 r=max(uObjB[i].xyz,0.01)*(int(uObjA[i].w+0.5)==1?1.15:1.);vec3 o=(pw-uObjA[i].xyz)/r,d=uSunDir/r;float m=-dot(o,d)/dot(d,d);
+            if(m>0.&&int(uObjD[i].x+0.5)!=1)gl*=smoothstep(0.92,1.08,length(o+d*m));}col+=uSunCol*min(gl,12.);}}
+      if(MAXB>1&&hq&&b<MAXB-1){nthr=vec3(F);cont=true;}else{rthr=vec3(F)*(prim?1.:smoothstep(0.,4.,tw));rrough=-2.*sg;}
     }else if(hit){
       tEnd=th;int id=int(h.y);vec3 p=ro+rd*th;
       vec3 n=calcNormal(p,th,id,prim?(hq?fineOct(th):uTOct):max(uTOct-2,3),hqp);
@@ -1271,7 +1411,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);
 const FS_REPRO=`#version 300 es
 precision highp float;precision highp int;
 uniform sampler2D uCur,uHist;uniform ivec2 uASize;uniform int uHistOK;uniform vec2 uPhase,uRes,uHistRes;
-uniform vec3 uCamPos,uPrevPos;uniform mat3 uCamMat,uPrevMat;uniform float uTf,uPrevTf;out vec4 o;
+uniform vec3 uCamPos,uPrevPos;uniform mat3 uCamMat,uPrevMat;uniform float uTf,uPrevTf,uWl;out vec4 o;
 vec4 A(ivec2 q){return texelFetch(uCur,clamp(q,ivec2(0),uASize-1),0);}
 void main(){
   ivec2 P=ivec2(gl_FragCoord.xy);ivec2 ph=ivec2(uPhase);ivec2 Q=P-ph;
@@ -1287,7 +1427,9 @@ void main(){
     if(l.z>0.05){vec2 hp=(l.xy/(l.z*uPrevTf)*uHistRes.y+uHistRes)*0.5;
       if(all(greaterThan(hp,vec2(0.5)))&&all(lessThan(hp,uHistRes-0.5))){
         vec4 h=texture(uHist,hp/vec2(textureSize(uHist,0)));float de=length(v);
-        if(abs(h.a-de)<0.05*de+0.4){vec3 e=(mx-mn)*0.12+0.002*(mx+mn);o=vec4(clamp(h.rgb,mn-e,mx+e),d);return;}}}}
+        if(abs(h.a-de)<0.05*de+0.4){vec3 e=(mx-mn)*0.12+0.002*(mx+mn);vec3 c=clamp(h.rgb,mn-e,mx+e);
+          /* v17: reflections don't move with the water they lie on, so on water the history counts for less */
+          if(abs(X.y-uWl)<0.004*d+0.02)c=mix(c,sp.rgb,0.5);o=vec4(c,d);return;}}}}
   o=vec4(sp.rgb,d);
 }`;
 function gpuName(){try{const d=gl.getExtension('WEBGL_debug_renderer_info');return d?gl.getParameter(d.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER)}catch(e){return '?'}}
@@ -1839,7 +1981,7 @@ function reproPass(T,H0,rw,rh,aw,ah,ph){
   gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,H0.t);gl.uniform1i(U(P,'uHist'),1);
   gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,liveA.t);gl.uniform1i(U(P,'uCur'),0);
   gl.uniform2i(U(P,'uASize'),aw,ah);gl.uniform1i(U(P,'uHistOK'),ok?1:0);gl.uniform2f(U(P,'uPhase'),ph[0],ph[1]);gl.uniform2f(U(P,'uRes'),rw,rh);
-  gl.uniform3fv(U(P,'uCamPos'),c.pos);gl.uniformMatrix3fv(U(P,'uCamMat'),false,[...C.r,...C.u,...C.f]);gl.uniform1f(U(P,'uTf'),Math.tan(c.fov*D2R/2));
+  gl.uniform3fv(U(P,'uCamPos'),c.pos);gl.uniformMatrix3fv(U(P,'uCamMat'),false,[...C.r,...C.u,...C.f]);gl.uniform1f(U(P,'uTf'),Math.tan(c.fov*D2R/2));gl.uniform1f(U(P,'uWl'),S.water.on?S.water.level:-1e9);
   if(ok){const PC2=camBasis(hc);gl.uniform2f(U(P,'uHistRes'),liveHist.w,liveHist.h);gl.uniform3fv(U(P,'uPrevPos'),hc.pos);gl.uniformMatrix3fv(U(P,'uPrevMat'),false,[...PC2.r,...PC2.u,...PC2.f]);gl.uniform1f(U(P,'uPrevTf'),Math.tan(hc.fov*D2R/2))}
   gl.drawArrays(gl.TRIANGLES,0,3);
 }
@@ -1908,7 +2050,7 @@ function frame(now){
       const pre=prePass(rw,rh);
       scenePass(acc[cur],acc[1-cur],rw,rh,0,1,{hist:liveHist,hideSel:hide,pre});fr=rw/W}
     liveHist={cam:JSON.parse(JSON.stringify(S.cam)),w:rw,h:rh};
-    dispScale=[rw/W,rh/H];accN=0;strip=0;preValid=false;refineScale=Math.min(1,Math.max(scale*1.3,rw/W));   // v16: never refine below the resolution the moving frame just showed (no blurry first still)if(prevMoving)estFullMs=Math.max(8,ms*2.5/(fr*fr));
+    dispScale=[rw/W,rh/H];accN=0;strip=0;preValid=false;refineScale=Math.min(1,Math.max(scale*1.3,rw/W));   /* v16: never refine below the resolution the moving frame just showed (no blurry first still) */if(prevMoving)estFullMs=Math.max(8,ms*2.5/(fr*fr));
     dispDenoise=0;displayPass(acc[cur],null,W,H,dispScale[0],dispScale[1]);cur=1-cur;
     gpuEnd({kind:'live',scale:fr});
   }else if(accN<refineTarget()&&!(booting&&accN>=1)){   // v16: while booting, one sample to look at; the cache and shadow map get the GPU

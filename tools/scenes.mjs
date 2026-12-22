@@ -21,7 +21,7 @@ for(const n of which==='all'?Object.keys(SC):which.split(',')){
   p.on('console',m=>{if(/error|warning/.test(m.type())&&!/ReadPixels|ERR_FAILED/.test(m.text()))errs.push(m.text().slice(0,300))});p.on('pageerror',e=>errs.push('PAGEERR '+e.message));
   await p.addInitScript(()=>{try{localStorage.clear()}catch(e){};window.__stop=false});await p.route(/fonts\.(googleapis|gstatic)/,r=>r.abort());
   const src=fs.readFileSync(file,'utf8').replace('window.__mesa={','window.__get=n=>eval(n);window.__mesa={');const tmp=`/tmp/_t${process.pid}.html`;fs.writeFileSync(tmp,src);
-  let r={scene:n};try{await p.goto('file://'+tmp);await p.waitForFunction(()=>window.__mesa,null,{timeout:60000});
+  let r={scene:n};try{await p.goto('file://'+tmp);await p.waitForFunction(()=>window.__mesa,null,{timeout:240000});
     await p.evaluate(`Object.assign(__mesa.S().render,${rj})`);await p.evaluate(SC[n]);await p.evaluate(()=>{__mesa.select(-1);__mesa.setQ(0);document.body.classList.add('noui')});
     await p.waitForFunction(()=>{const i=__mesa.info();return i.bakeOK&&i.shadowMap},null,{timeout:180000});
     if(mode!=='live'){await p.evaluate(()=>__mesa.markDirty());await p.waitForFunction(()=>document.querySelector('#ringt').textContent==='Ready',null,{timeout:300000});await p.screenshot({path:`${out}/${n}-still.png`})}
