@@ -782,7 +782,7 @@ vec3 indirect(vec3 p,vec3 n,int id,float ao,bool hq){
   vec3 amb=ambient();float bou=clamp(dot(n,normalize(vec3(-uSunDir.x,0.,-uSunDir.z)+1e-4)),0.,1.);
   if(uFx.z==0)return amb*(0.5+0.5*n.y)*ao*0.95+uSunCol*0.06*bou*ao+uHorizon*0.04*ao;
   /* without the map: open sky, and a little sunlight returned from the side away from the sun */
-  vec4 A=vec4(vec3(0.035)*(0.4+bou),0.9),D=vec4(0),G=vec4(uCLow*max(uSunDir.y,0.),0.);
+  vec4 A=vec4(vec3(0.035)*(0.4+bou),0.76),D=vec4(0),G=vec4(uCLow*max(uSunDir.y,0.),0.);
   vec4 gl=vec4(0,0,1,0);int gk=0;
   if(uGiW>0.){vec4 L;float m;int k=giPick(p.xz,0,L,m);gl=L;gk=k;vec3 u=vec3((p.xz-L.xy)/L.z+0.5,float(k));
     vec4 a=textureLod(uGi,u,0.),d=textureLod(uGi,u+vec3(0,0,4),0.),g=G;if(id>0)g=textureLod(uGi,u+vec3(0,0,8),0.);
