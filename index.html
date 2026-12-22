@@ -374,6 +374,7 @@ out vec4 fragColor;
 #endif
 const mat2 M2=mat2(0.8,-0.6,0.6,0.8);
 int gIgnore=-1;bool gNoT=false;int gMask=-1;   // v12: bit i set = object i can matter for the current ray
+float gGrain=1.;   /* > 1: this pixel's samples vary in rare bright spots, so a few of them say too little about its noise (adaptive stop) */
 float gDepth=1e5;   // primary hit distance (live frames store it for reprojection)
 int ZERO=0;
 float gSoft=0.;   // v17: roughness of the surface this ray bounced off; blurs highlights it finds (path regularisation: no fireflies)
@@ -1095,7 +1096,7 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
   return mix(uWaterOn==1?uWaterCol*(ambient()*0.7+uSunCol*0.25)+uHorizon*0.06:uHorizon*0.3,sky(rd,false),smoothstep(-0.12,0.04,rd.y));   /* the refining program traces for real; this is only what a mirror seen in a mirror reflects */
 #else
   if(uFx.w==0)return sky(rd,false);
-  bool wat=rough<0.;float w=max(wat?-rough:0.32*rough,0.004);
+  bool wat=rough<0.;bool sat=rough>0.05;float w=max(wat?-rough:(sat?1.2:0.32)*rough,0.004);   /* sat: satin. Its cone is too wide for a mirror image, so everything it sees is averaged over the cone's width where it lands */
   /* objects */
   float to=1e9;int oi=-1;int msk=uObjCount>0?rayMask(ro,rd,0.):0;
   if(msk!=0){gNoT=true;gMask=msk;float t=0.3;
@@ -1116,7 +1117,7 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
         tt=mix(a0,a1,d0/(d0-d1));}
       if(a<-1.4*w)break;
       pt=t;pd=max(d,1e-3);t+=max(d*0.6,t*(0.25+0.02*float(i))+0.4);   /* reaches ~10 km at grazing angles; steeper rays leave at uMaxH long before */}
-    cov=wat?smoothstep(w*1.4,-w*1.4,amin)*(1.-smoothstep(0.5,0.62,rd.y)):in0?1.:0.;cov=smoothstep(0.03,0.97,cov);   /* (few pixels need both sides) */
+    cov=wat||sat?smoothstep(w*1.4,-w*1.4,amin)*(wat?1.-smoothstep(0.5,0.62,rd.y):1.):in0?1.:0.;cov=smoothstep(0.03,0.97,cov);   /* (few pixels need both sides) */
   }
   /* the screen's colours carry the air from the eye to that spot; the stretch from the eye to here is added again by
      render(), so it is taken out first */
@@ -1128,7 +1129,7 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
     float tc=uCloudHeight/max(rd.y,1e-4);   /* sky: aim at the cloud layer, so clouds get the right parallax */
     float th=kd==0?tt:kd==1?to:kd==2?tp:min(tc,9e4);vec3 q=ro+rd*th;float h0=0.;if(kd==0){h0=bakedH(q.xz);q.y=min(q.y,h0);}
     vec3 hc=vec3(0);float hw=0.;   /* (water in a mirror: never from the screen, it looks nothing like that from down there; nor where things touch: the pixel would feed on itself) */
-    if(uHistOn==1&&kd!=2&&!(kd==1&&to<1.5)){vec3 v=q-uPrevPos;vec3 l=v*uPrevMat;
+    if(uHistOn==1&&!sat&&kd!=2&&!(kd==1&&to<1.5)){vec3 v=q-uPrevPos;vec3 l=v*uPrevMat;
       if(l.z>0.05){vec2 hp=(l.xy/(l.z*uPrevTf)*uHistRes.y+uHistRes)*0.5;vec2 em=min(hp,uHistRes-hp);float ed=smoothstep(1.,0.06*uHistRes.y,min(em.x,em.y));
         if(ed>0.){float de=length(v);vec2 ts=1./vec2(textureSize(uPrev,0));
           vec2 o=(wat?vec2(0,1):vec2(0.6,0.8))*w*uHistRes.y*0.5/uPrevTf;float ws=0.,gc=0.;
@@ -1145,15 +1146,15 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
       if(kd==3||kd==2){vec3 sd=rd;if(kd==2)sd.y=-sd.y;fc=sky(sd,false);
         if(uCloudCover>0.01&&sd.y>0.01){   /* the cloud layer from 3 octaves; light from the noise's own slope */
           vec2 cq=(q.xz)*0.0011/uCloudSize+vec2(5.3,1.7);if(kd==2)cq+=sd.xz*(uCloudHeight/sd.y)*0.0011/uCloudSize;
-          vec3 f=vec3(0);float b=0.5;for(int i=ZERO;i<3;i++){f+=b*noised(cq);cq=M2*cq*2.02;b*=0.5;}
-          float thr=mix(0.95,0.15,uCloudCover),wd=mix(0.02,0.45,uCloudSoft)+w;float cc=smoothstep(thr-w*0.5,thr-w*0.5+wd,f.x*0.75+0.5);
+          vec3 f=vec3(0);float b=0.5,fq=w*th*0.0011/uCloudSize,lost=0.;for(int i=ZERO;i<3;i++){float at=sat?exp(-6.*fq*fq):1.;f+=b*at*noised(cq);lost+=b*(1.-at);cq=M2*cq*2.02;b*=0.5;fq*=2.02;}
+          float thr=mix(0.95,0.15,uCloudCover),wd=mix(0.02,0.45,uCloudSoft)+w;float cc;if(sat){wd+=lost*0.8;thr-=lost*0.4;}cc=smoothstep(thr-w*0.5,thr-w*0.5+wd,f.x*0.75+0.5);
           vec3 am=ambient();float lt=1.-clamp(0.45-0.25*cc,0.,1.)*0.85;
           vec3 cl=mix(am*0.7*(1.-uCloudDark*0.75)+uSunCol*0.05,uSunCol*1.1+am*0.55,lt)*mix(1.,0.45,uCloudDark*smoothstep(0.4,1.,cc));
           float tcl=uCloudHeight/sd.y;cl=mix(cl,uHorizon,1.-exp(-tcl*uHaze*0.00007));
           fc=mix(fc,cl,cc*exp(-tcl*0.000035)*smoothstep(0.,0.06,sd.y));}
         if(kd==2){float F=(0.02+0.98*pow(1.-clamp(sd.y+0.04,0.,1.),5.))*smoothstep(0.,4.,tp);fc=mix(uWaterCol*(ambient()*0.55+uSunCol*clamp(uSunDir.y,0.,1.)*0.35),fc,F);}
       }else{
-        if(kd==0){float e=max(2.,0.006*length(q-uCamPos));n=normalize(vec3(h0-bakedH(q.xz+vec2(e,0)),e,h0-bakedH(q.xz+vec2(0,e))));
+        if(kd==0){float e=max(2.,0.006*length(q-uCamPos));if(sat)e=max(e,2.*w*th);n=normalize(vec3(h0-bakedH(q.xz+vec2(e,0)),e,h0-bakedH(q.xz+vec2(0,e))));
           /* the ground's palette at a glance: rock, plant cover on gentle slopes, sand by the water, snow up high */
           float hr=q.y/max(uTHeight,1.);alb=mix(mix(uCRock,uCRock2,0.45)*0.9,uCLow*vec3(0.8,0.78,0.7),smoothstep(0.62,0.9,n.y)*uGrass*0.8);
           if(uWaterOn==1)alb=mix(alb,mix(uCRock2,SANDC,0.6),(1.-smoothstep(0.5,4.,q.y-uWaterLevel))*smoothstep(0.55,0.8,n.y));
@@ -1165,6 +1166,7 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
           if(uShadOn==1)vis=clamp(1.+(q.y-shadSample(q.xz).x),0.,1.);}
         fc=alb*(ambient()*(0.5+0.5*n.y)*0.95+uHorizon*0.04+uSunCol*clamp(dot(n,uSunDir),0.,1.)*vis*(1.-0.35*uCloudCover*float(uFx.y)));
         if(kd==1){int mt=int(uObjC[oi].w+0.5);if(mt==2||mt==3){float ry=reflect(rd,n).y;fc=uObjC[oi].rgb*mix(uWaterOn==1?uWaterCol*0.6+uHorizon*0.15:uHorizon*0.4,mix(uHorizon,uZenith,1.-exp(-max(ry,0.)*6.5)),smoothstep(-0.05,0.05,ry));}}}
+      if(sat&&kd!=3)fc=mix(fc,envApprox(vec3(0,-1,0),w,kd==2?uWaterLevel:1e9),kd==1?0.25:0.6);   /* land and water keep a hint of their patches */
       vec4 fa=airLite(ro,rd,kd==3?1e9:th);fc=fc*fa.w+fa.xyz;
     }
     else fc=hc;
@@ -1303,7 +1305,7 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
         /* v17: one reflected (or, for glass, refracted) ray. Refining: a GGX sample, with polish and glass choosing
            between their layers at random by Fresnel weight; moving: the mirror ray, weighted by the average of those samples. */
         bool ray=MAXB>1&&hq,glass=m.kind==7;vec3 h=n;
-        if(ray&&m.rough>0.02)h=ggxVndf(n,rd,m.rough,ldSample(5));
+        if(ray&&m.rough>0.02){h=ggxVndf(n,rd,m.rough,ldSample(5));if(m.metal>0.5)gGrain=10.;}
         vec3 r=reflect(rd,h);float nl=dot(r,n);
         nro=p+n*(0.002*th+0.08);nrd=r;nthr=E;
         float pr=1.,u=0.;
@@ -1509,7 +1511,7 @@ void main(){
   if(!(col.x==col.x&&col.y==col.y&&col.z==col.z))col=vec3(0);
 #ifdef REFINE
   vec4 pv=texelFetch(uPrev,ivec2(gl_FragCoord.xy),0);vec3 mn=mix(pv.rgb,col,uBlend);
-  float lx=dot(col,LW);fragColor=vec4(mn,mix(pv.a,(lx-dot(pv.rgb,LW))*(lx-dot(mn,LW)),uBlend));
+  float lx=dot(col,LW);fragColor=vec4(mn,mix(pv.a,gGrain*(lx-dot(pv.rgb,LW))*(lx-dot(mn,LW)),uBlend));
 #else
   fragColor=vec4(col,gDepth);   // v13: live frames are drawn whole (blend 1) and keep the hit distance for reprojection
 #endif
