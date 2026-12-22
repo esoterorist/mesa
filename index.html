@@ -251,6 +251,10 @@ body.noui #bar,body.noui #panel,body.noui #dots,body.noui #ring,body.noui #gizmo
       Welford's online algorithm (Technometrics 1962) in the accumulation target's alpha channel.
   - Per-ray object culling (v12): ray / bounding-sphere tests once per ray, so the march evaluates only objects the ray
       can reach (the standard bounding-volume test; Claybook-style cone widening for the prepass).
+  - Object shadows and ambient occlusion (v17): signed penumbra (inside and outside the silhouette) and sphere occlusion after
+      Inigo Quilez, "Soft shadows in raymarched SDFs", "Sphere - soft shadow" and "Sphere ambient occlusion" (iquilezles.org, MIT);
+      closest approach triangulated between march steps after Sebastian Aaltonen (Claybook, GDC 2018). The closed-form
+      silhouettes of ellipsoid, box and cylinder are our own derivation.
   - Live-frame reprojection (v13): checkerboard rendering (El Mansouri, "Rendering Rainbow Six Siege", GDC 2016) and
       reprojection of the previous frame by depth with neighbourhood colour clamping (Karis, "High Quality Temporal
       Supersampling", SIGGRAPH 2014). Own code.
@@ -602,9 +606,9 @@ float calcAO(vec3 p,vec3 n,int id){
     float sy=uObjB[i].y;v.y+=A.w>6.5?0.35*sy:A.w>3.5&&A.w<4.5?-0.3*sy:0.;
     float sg=A.w>2.5&&A.w<4.5||A.w>6.5?0.:max(sy-ra,0.);v.y-=clamp(v.y,-sg,sg);
     l2=max(dot(v,v),1e-3);float h2=l2/(ra*ra);float o=clamp(0.5*(dot(n,v)/ra+1.)/h2,0.,1.);
-    ao*=1.-o*sqrt(o)*(1.-smoothstep(12.,36.,h2));}
+    ao*=max(1.-1.25*o*sqrt(o)*(1.-smoothstep(12.,36.,h2)),0.05);}
   if(near!=0){gNoT=true;gMask=near;float d=map(p+n*hc,3).x;gNoT=false;gMask=-1;
-    float o=clamp(1.-1.5*d/hc,0.,1.);ao*=1.-0.5*o;}
+    float o=clamp(1.-1.5*d/hc,0.,1.);ao*=1.-0.6*o;}
   if(uBakeOn==1){
     if(id==0){
       /* creases: how far the smoothed ground (two coarser cache layers) lies above the point */
@@ -615,7 +619,7 @@ float calcAO(vec3 p,vec3 n,int id){
       ao*=clamp(mix(0.78,0.37,smoothstep(0.45,0.95,n.y))-0.5*c1-0.6*c2,0.08,1.);
     }else{
       /* an object's foot darkens toward the ground it stands on */
-      float ra=uObjD[id-1].w;ao*=1.-0.6*exp(-max(p.y-bakedH(p.xz),0.)/(0.3*ra))*clamp(1.-n.y,0.,1.);}
+      float ra=uObjD[id-1].w;ao*=1.-0.8*exp(-max(p.y-bakedH(p.xz),0.)/(0.5*ra))*clamp(1.-n.y,0.,1.);}
   }else if(id==0)ao*=0.45;
   return ao;}
 
