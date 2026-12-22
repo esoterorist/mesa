@@ -1519,7 +1519,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);
 const FS_REPRO=`#version 300 es
 precision highp float;precision highp int;
 uniform sampler2D uCur,uHist;uniform ivec2 uASize;uniform int uHistOK;uniform vec2 uPhase,uRes,uHistRes;
-uniform vec3 uCamPos,uPrevPos;uniform mat3 uCamMat,uPrevMat;uniform float uTf,uPrevTf,uWl;out vec4 o;
+uniform vec3 uCamPos,uPrevPos;uniform mat3 uCamMat,uPrevMat;uniform float uTf,uPrevTf,uWl,uCalm;out vec4 o;
 vec4 A(ivec2 q){return texelFetch(uCur,clamp(q,ivec2(0),uASize-1),0);}
 void main(){
   ivec2 P=ivec2(gl_FragCoord.xy);ivec2 ph=ivec2(uPhase);ivec2 Q=P-ph;
@@ -1527,17 +1527,25 @@ void main(){
   vec2 a=vec2(Q)*0.5;ivec2 a0=ivec2(floor(a));vec2 f=a-vec2(a0);
   vec4 s00=A(a0),s10=A(a0+ivec2(1,0)),s01=A(a0+ivec2(0,1)),s11=A(a0+ivec2(1,1));
   vec4 sp=mix(mix(s00,s10,f.x),mix(s01,s11,f.x),f.y);
+  /* v17: on a row or column of fresh samples only the two neighbours count: a cloud streak one row thin used to come out dotted */
+  if(f.y==0.){s01=s00;s11=s10;}if(f.x==0.){s10=s00;s11=s01;}
   vec3 mn=min(min(s00.rgb,s10.rgb),min(s01.rgb,s11.rgb)),mx=max(max(s00.rgb,s10.rgb),max(s01.rgb,s11.rgb));
-  float d=min(min(s00.a,s10.a),min(s01.a,s11.a));
+  float d=min(min(s00.a,s10.a),min(s01.a,s11.a)),d2=max(max(s00.a,s10.a),max(s01.a,s11.a));
   if(uHistOK==1){
     vec2 uv=(2.*(vec2(P)+0.5)-uRes)/uRes.y;vec3 rd=normalize(uCamMat*vec3(uv*uTf,1.));
-    vec3 X=uCamPos+rd*d;vec3 v=X-uPrevPos;vec3 l=v*uPrevMat;   // (dot r, dot u, dot f) with the previous camera
+    /* v17: at a silhouette the pixel may belong to either side: try the near depth, then the far one (it used to be always near: jagged, dotted outlines) */
+    for(int i=0;i<2;i++){float dd=i==0?d:d2;if(i==1&&d2<d*1.05+0.4)break;
+    vec3 X=uCamPos+rd*dd;vec3 v=X-uPrevPos;vec3 l=v*uPrevMat;   // (dot r, dot u, dot f) with the previous camera
     if(l.z>0.05){vec2 hp=(l.xy/(l.z*uPrevTf)*uHistRes.y+uHistRes)*0.5;
       if(all(greaterThan(hp,vec2(0.5)))&&all(lessThan(hp,uHistRes-0.5))){
-        vec4 h=texture(uHist,hp/vec2(textureSize(uHist,0)));float de=length(v);
-        if(abs(h.a-de)<0.05*de+0.4){vec3 e=(mx-mn)*0.12+0.002*(mx+mn);vec3 c=clamp(h.rgb,mn-e,mx+e);
+        vec4 h=texture(uHist,hp/vec2(textureSize(uHist,0)));float de=length(v),tol=0.05*de+0.4;
+        if(abs(h.a-de)>=tol)h=texelFetch(uHist,ivec2(hp),0);   /* the filter mixed two depths: the nearest texel is one or the other */
+        if(abs(h.a-de)<tol){vec3 e=(mx-mn)*0.12+0.002*(mx+mn);vec3 c=clamp(h.rgb,mn-e,mx+e);
+          /* v17: every pixel is drawn afresh within four frames, so while only the camera moves (uCalm = 1) the history is
+             mostly believed: clamping it fully wiped out detail finer than the sample grid three frames out of four */
+          c=mix(c,h.rgb,uCalm);
           /* v17: reflections don't move with the water they lie on, so on water the history counts for less */
-          if(abs(X.y-uWl)<0.004*d+0.02)c=mix(c,sp.rgb,0.5);o=vec4(c,d);return;}}}}
+          if(abs(X.y-uWl)<0.004*dd+0.02)c=mix(clamp(h.rgb,mn-e,mx+e),sp.rgb,0.5);o=vec4(c,dd);return;}}}}}
   o=vec4(sp.rgb,d);
 }`;
 function gpuName(){try{const d=gl.getExtension('WEBGL_debug_renderer_info');return d?gl.getParameter(d.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER)}catch(e){return '?'}}
@@ -2178,7 +2186,7 @@ function displayPass(T,fb,w,h,sx,sy,raw){
 }
 let dispScale=[1,1],refineScale=1,strip=0,stripN=1,estFullMs=40;
 /* v13 live reprojection (see FS_REPRO) */
-const PHASES=[[0,0],[1,1],[1,0],[0,1]];let liveA=null,livePh=0,liveHist=null;
+const PHASES=[[0,0],[1,1],[1,0],[0,1]];let liveA=null,livePh=0,liveHist=null,liveCalm='';
 function reproPass(T,H0,rw,rh,aw,ah,ph){
   const P=P_REPRO,c=S.cam,C=camBasis(c),hc=liveHist&&liveHist.cam,ok=!!hc&&H0.w===T.w;
   gl.bindFramebuffer(gl.FRAMEBUFFER,T.f);gl.viewport(0,0,rw,rh);gl.useProgram(P.prog);
@@ -2186,6 +2194,7 @@ function reproPass(T,H0,rw,rh,aw,ah,ph){
   gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,liveA.t);gl.uniform1i(U(P,'uCur'),0);
   gl.uniform2i(U(P,'uASize'),aw,ah);gl.uniform1i(U(P,'uHistOK'),ok?1:0);gl.uniform2f(U(P,'uPhase'),ph[0],ph[1]);gl.uniform2f(U(P,'uRes'),rw,rh);
   gl.uniform3fv(U(P,'uCamPos'),c.pos);gl.uniformMatrix3fv(U(P,'uCamMat'),false,[...C.r,...C.u,...C.f]);gl.uniform1f(U(P,'uTf'),Math.tan(c.fov*D2R/2));gl.uniform1f(U(P,'uWl'),S.water.on?S.water.level:-1e9);
+  {const k=[JSON.stringify([S.sun,S.sky,S.terrain,S.water,S.objects,S.sel,S.brush,S.render]),hmGen,bakeGen,shadTick,cm.key,gi.w,gi.tasks.length,...(S.brush.mode!=='off'?brushPos:[])].join('|');gl.uniform1f(U(P,'uCalm'),k===liveCalm?.8:0);liveCalm=k}
   if(ok){const PC2=camBasis(hc);gl.uniform2f(U(P,'uHistRes'),liveHist.w,liveHist.h);gl.uniform3fv(U(P,'uPrevPos'),hc.pos);gl.uniformMatrix3fv(U(P,'uPrevMat'),false,[...PC2.r,...PC2.u,...PC2.f]);gl.uniform1f(U(P,'uPrevTf'),Math.tan(hc.fov*D2R/2))}
   gl.drawArrays(gl.TRIANGLES,0,3);
 }
