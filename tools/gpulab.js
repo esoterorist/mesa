@@ -2,7 +2,7 @@
 // Use from a page on the same site: (0,eval)(await (await fetch(RAW+'/tools/gpulab.js')).text()); await __labLoad(RAW+'/index.html')
 window.__labLoad=async url=>{const h=await (await fetch(url)).text();
   Storage.prototype.setItem=()=>{};Storage.prototype.getItem=()=>null;Storage.prototype.removeItem=()=>{};
-  document.open();document.write(h.replace('window.__mesa={','window.__get=n=>eval(n);window.__mesa={'));document.close();return h.length};
+  document.open();document.write(h.replace('window.__mesa={','window.__get=n=>eval(n);window.__mesa={').replace('<head>','<head><script>window.__T0=performance.now();window.__PT=[];(()=>{const P=WebGL2RenderingContext.prototype,l=P.getProgramParameter;P.getProgramParameter=function(p,k){const t=performance.now(),r=l.call(this,p,k);__PT.push(Math.round(performance.now()-t));return r}})()</'+'script>'));document.close();return h.length};
 // __labBench(): sets up fixed scenes on the loaded build and times them (ms at 512x320, min of n rounds)
 window.__labBench=async(names=['default','objects','water','clouds'],n=10)=>{const S=__mesa.S,T=(x,z)=>__mesa.terrainH(x,z),out={gpu:__mesa.info().gpu};
   const base=JSON.stringify({...S()}),W=()=>S().water.on?S().water.level:-1e9;
@@ -14,3 +14,6 @@ window.__labBench=async(names=['default','objects','water','clouds'],n=10)=>{con
   const wait=async()=>{const t=performance.now();await new Promise(r=>setTimeout(r,900));while(!(__mesa.info().bakeOK&&__mesa.info().shadowMap)&&performance.now()-t<15000)await new Promise(r=>setTimeout(r,150));await new Promise(r=>setTimeout(r,600))};
   for(const k of names){Object.assign(S(),JSON.parse(base));sc[k]();__mesa.repack();__mesa.markDirty();await wait();const a=__mesa.bench(n),b=__mesa.bench(n);out[k]=[Math.min(a.live,b.live),Math.min(a.liveMed,b.liveMed),Math.min(a.refine,b.refine),Math.min(a.refineMed,b.refineMed)]}
   return JSON.stringify(out)};
+
+window.__labBoot=async()=>{const r={};const T=()=>Math.round(performance.now()-__T0);while(!window.__mesa)await new Promise(r=>setTimeout(r,20));r.script=T();r.link=__PT.slice();
+  while(!__mesa.info().bakeOK&&T()<60000)await new Promise(r=>setTimeout(r,20));r.bake=T();while(!__mesa.info().shadowMap&&T()<60000)await new Promise(r=>setTimeout(r,20));r.shadow=T();return JSON.stringify(r)};
