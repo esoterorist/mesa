@@ -2140,7 +2140,7 @@ function giFade(k,a){gl.bindFramebuffer(gl.FRAMEBUFFER,giFb);for(let i=0;i<3;i++
   if(a<1&&!moved){gl.enable(gl.BLEND);gl.blendColor(0,0,0,a);gl.blendFunc(gl.CONSTANT_ALPHA,gl.ONE_MINUS_CONSTANT_ALPHA)}
   gl.drawArrays(gl.TRIANGLES,0,3);gl.disable(gl.BLEND);gl.activeTexture(gl.TEXTURE0);giCurL.set(giNewL.subarray(k*4,k*4+4),k*4)}
 function giKey(){const T=S.terrain,K=S.sky;return [bakeKey,bakeGen,gi.hm,derived().dir.map(v=>v.toFixed(3)),T.low,T.rock,T.rock2,T.snow,T.snowLine,T.grass,JSON.stringify(S.water),S.render.cloudShadows!==false?[K.cloudCover,K.cloudSize,K.cloudHeight,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudThick,cm.ok]:0].join('|')}
-const giOff=()=>off(P_GIR)||off(P_GIG)||off(P_GIF)||S.render.bounce===false||S.render.bake===false;
+const giOff=()=>off(P_BAKE)||off(P_GIR)||off(P_GIG)||off(P_GIF)||S.render.bounce===false||S.render.bake===false;
 const giReady=()=>giOff()||(gi.ok&&gi.w>=1&&!gi.tasks.length&&gi.any<0&&gi.key===giKey());
 function updateGi(now,moving){
   if(giOff()){gi.w=0;return}
