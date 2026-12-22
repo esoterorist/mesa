@@ -436,10 +436,12 @@ vec2 shadLayer(vec2 x,vec4 L,int k){
   vec3 q=vec3((x-L.xy)/L.z+0.5,float(L.w>=1.?k+8:k));vec2 r=textureLod(uShad,q,0.).xy;
   if(L.w>0.&&L.w<1.){q.z+=8.;r=mix(r,textureLod(uShad,q,0.).xy,L.w);}
   return r;}
+/* the cascades at x: (height below which the sun is blocked, how much of the sun disc the ground there sees).
+   uShadSun.z = how far the sun rose since the moment baked, .w = 1/disc radius */
 vec2 shadSample(vec2 x){
   vec4 L;float m;int k=bakePick(x,L,m);vec2 r=shadLayer(x,L,k);
   if(k<7&&m>0.8)r=mix(r,shadLayer(x,bakeL(k+1),k+1),smoothstep(0.8,0.97,m));
-  return r;
+  return vec2(r.x,smoothstep(-1.,1.,(uShadSun.z-r.y)*uShadSun.w));
 }
 
 /* ---------- objects ---------- */
@@ -743,8 +745,7 @@ Mat getMat(int id,vec3 p,vec3 n){
 /* ===== v17 seam: terrain sun visibility from the shadow cascades (owner: cascades) ===== */
 float terrSun(vec3 p,vec3 n,int id,float tcam){
   vec2 ss=shadSample(p.xz);
-  /* ground: the part of the sun disc (radius 1/uShadSun.w) above the horizon; uShadSun.z = elevation since the bake */
-  if(id==0)return smoothstep(-1.,1.,(uShadSun.z-ss.y)*uShadSun.w);
+  if(id==0)return ss.y;
   /* above the ground (objects): against the blocking height, softer the higher the shadow stands over the land */
   float w=0.4+0.002*tcam+min(4.*max(ss.x-bakedH(p.xz),0.),600.)/uShadSun.w;return clamp(1.+(p.y-ss.x)/w,0.,1.);
 }
@@ -903,8 +904,9 @@ void main(){ZERO=min(uFrame,0);vec2 f=gl_FragCoord.xy/uRes-0.5;vec2 x=uBakeDst.x
     float hb=textureLod(uBake,vec3(q+0.5,float(j)),0.).r;
     A=max(A,(hb-b)/u);
     S=max(S,hb-u*tn);
-    /* short steps only where the land comes near the line to the sun's disc and could still change the penumbra */
-    u+=max(cell*0.75,A>th?u*0.1:clamp((b+max(A,tl)*u-hb)*0.7,u*0.03,u*0.14));
+    /* uBakeNext = 1 (sun at rest): short steps where the land comes near the line to the sun's disc and could still change
+       the penumbra, so narrow spires far off keep a clean edge. 0 (sun moving): plain 10 % growth, half the cost */
+    u+=max(cell*0.75,A>th||uBakeNext==0?u*0.1:clamp((b+max(A,tl)*u-hb)*0.7,u*0.025,u*0.2));
     if(u>9000.||(uMaxH-h0<=A*u&&uMaxH-u*tn<=S))break;}
   fragColor=vec4(S,clamp(atan(A)-el,-M,M),0,0);}
 #elif defined(PREPASS)
@@ -1105,7 +1107,7 @@ const dummyArr=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D_ARRAY,dummyArr);g
 gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
 let bakeOK=false,bakeKey='',terrainChangeT=0,hmGen=0,bakeNext=0,bakeGen=0,booting=true;   // v16: booting until the first cache + shadow map are done
 /* v17 sun shadow cascades: two slots (keyframes of the sun's path) of one 512^2 RG32F layer per cache layer (see shadSample / SHADOW) */
-const SN=512;let shadTex=null,shadFb=null,shadOK=false,shadNext=0,shadGen=0,shadTick=0,shadPhase=-1,shadPer=2;
+const SN=512;let shadTex=null,shadFb=null,shadOK=false,shadNext=0,shadGen=0,shadTick=0,shadPhase=-1,shadPer=2,shadFine=1,shadBase='',shadStill=0;
 // one round of work, nearest layers first: [layer, band, bands]. The near layers walk furthest, so they go in two halves; all units cost about the same
 const SU=[[0,0,2],[0,1,2],[1,0,2],[1,1,2],[2,0,2],[2,1,2],[3,0,2],[3,1,2],[4,0,1],[5,0,1],[6,0,1],[7,0,1]];
 // per layer: newest slot, the tick it was finished, how many ticks to slide over to it, what it was baked for
@@ -1357,7 +1359,7 @@ function patchBake(){const [i0,j0,i1,j1]=hmDirty;hmDirty=null;const T=S.terrain;
 // ~0.1 s) behind the sun, as an interpolation between two baked keyframes: shadows sweep along with the sun, with no
 // pops and no seams between layers. A slow GPU does one unit per frame (12 frames a round), a fast one four (3 frames).
 // the sun as the shadow program wants it: unit xz toward it, rise per metre, elevation, disc radius (as jittered in surfBasic)
-function shadowSun(){const L=derived(),d=L.dir,l=Math.max(1e-4,Math.hypot(d[0],d[2]));return [d[0]/l,d[2]/l,Math.min(50,d[1]/l),Math.atan(Math.min(50,d[1]/l)),L.size*1.6]}
+function shadowSun(){const L=derived(),d=L.dir,l=Math.max(1e-4,Math.hypot(d[0],d[2]));return [d[0]/l,d[2]/l,Math.min(50,d[1]/l),Math.atan(Math.min(50,d[1]/l)),L.size*1.6,shadFine]}
 const shadowW=k=>clamp((shadTick-shadL[k].t)/shadL[k].n,0,1);   // how far layer k has slid to its newest keyframe
 // how much the sun has risen since the moment on screen: horizon angles stay true, so elevation answers at once.
 // Only near the baked elevation, where the stored angles aren't clamped (a jump just slides)
@@ -1365,14 +1367,17 @@ let shadElN=6;
 function shadowDEl(){if(!shadEl.length)return 0;const s=shadowSun(),M=Math.max(.05,3*s[4]),d=s[3]-shadEl[0];return d*(1-smooth(.4*M,.9*M,Math.abs(d)))}
 function shadowLevel(k,slot,sun=shadL[k].sun[slot],band=0,bands=1){shadL[k].sun[slot]=sun;
   gl.bindFramebuffer(gl.FRAMEBUFFER,shadFb);gl.framebufferTextureLayer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,shadTex,0,k+slot*BL);gl.viewport(0,0,SN,SN);gl.useProgram(P_SHAD.prog);
-  setUniforms(P_SHAD,{res:[SN,SN],noShad:true,frame:frameNo++});gl.uniform4f(U(P_SHAD,'uShadSun'),sun[0],sun[1],sun[2],sun[4]);
+  setUniforms(P_SHAD,{res:[SN,SN],noShad:true,frame:frameNo++});gl.uniform4f(U(P_SHAD,'uShadSun'),sun[0],sun[1],sun[2],sun[4]);gl.uniform1i(U(P_SHAD,'uBakeNext'),sun[5]);
   gl.uniform4f(U(P_SHAD,'uBakeDst'),bakeL[k*4],bakeL[k*4+1],bakeL[k*4+2],k);
   if(bands>1){gl.enable(gl.SCISSOR_TEST);gl.scissor(0,SN/bands*band,SN,SN/bands)}gl.drawArrays(gl.TRIANGLES,0,3);if(bands>1)gl.disable(gl.SCISSOR_TEST)}
-const shadowKey=()=>bakeGen+'|'+shadGen+'|'+shadowSun().map(v=>v.toFixed(5)).join(',');
-function shadowReady(){if(!P_SHAD||S.render.bake===false||S.render.shadowMap===false)return true;if(!shadOK)return false;const key=shadowKey();return shadL.every((l,k)=>l.key===key&&shadowW(k)>=1)}
+const shadowBase=()=>bakeGen+'|'+shadGen+'|'+shadowSun().slice(0,5).map(v=>v.toFixed(5)).join(','),shadowKey=()=>shadowBase()+'|'+shadFine;
+function shadowReady(){if(!P_SHAD||S.render.bake===false||S.render.shadowMap===false)return true;if(!shadOK||!shadFine)return false;const key=shadowKey();return shadL.every((l,k)=>l.key===key&&shadowW(k)>=1)}
 function updateShadow(now){
   if(!P_SHAD){if(bakeOK||!P_BAKE)booting=false;return}
   if(!bakeOK||S.render.bake===false||S.render.shadowMap===false){if(shadOK){shadOK=false;markDirty()}for(const l of shadL){l.key='';l.next=null}shadNext=0;shadPhase=-1;if(bakeOK||S.render.bake===false)booting=false;return}
+  // quick bakes while things move, one round of fine ones once they rest (6 frames unchanged)
+  const base=shadowBase();if(!shadOK)shadStill=9;else if(base!==shadBase)shadStill=0;else shadStill++;
+  shadBase=base;shadFine=shadStill>=6?1:0;
   const sun=shadowSun(),key=shadowKey();
   if(!shadOK){   // first fill, one slot. While the app boots nothing else needs the GPU, so more layers go per frame
     for(let n=booting?(gpuT.iv<24?4:2):2;n>0&&!shadOK;n--){const l=shadL[shadNext];l.t=-1e9;l.key=key;shadowLevel(shadNext,l.slot,sun);
