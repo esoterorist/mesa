@@ -766,17 +766,17 @@ int giPick(vec2 x,int k,out vec4 L,out float m){
 /* gl: the map layer p lies in (centre, size) and gk its number; the objects that matter are close by, so it serves them too */
 vec3 objBleed(vec3 p,vec3 n,int id,vec3 amb,vec4 gl,int gk){
   vec3 g=vec3(0);vec3 bq=p-uGiB.xyz;if(dot(bq,bq)>uGiB.w*uGiB.w)return g;
+  float S=-1e5;if(uGiW>0.)S=textureLod(uGi,vec3((p.xz-gl.xy)/gl.z+0.5,float(gk+8)),0.).a;   /* height the sun is blocked up to here: close enough to serve the objects near p */
   for(int i=ZERO;i<uObjCount;i++){vec4 O=uGiO[i];if(i==id-1||O.w==0.)continue;
-    vec3 v=uObjA[i].xyz-p;float d2=dot(v,v);bool em=O.w<0.;float R=abs(O.w),lim=(em?196.:49.)*R*R;if(d2>lim)continue;
+    vec3 v=uObjA[i].xyz-p;float d2=dot(v,v);bool em=O.w<0.;float R=abs(O.w),lim=(em?196.:36.)*R*R;if(d2>lim)continue;
     float s=R/sqrt(max(d2,R*R));vec3 w=v*inversesqrt(max(d2,1e-4));
     float c=clamp((dot(n,w)+0.6*s)/(1.+0.6*s),0.,1.);float win=1.-d2/lim;float ff=s*s*c*win*win;
     if(em){g+=O.rgb*ff;continue;}
-    float f=0.5-0.5*dot(w,uSunDir);float su=1.;
-    if(uGiW>0.)su=clamp(1.+(uObjA[i].y+R*0.5-textureLod(uGi,vec3((uObjA[i].xz-gl.xy)/gl.z+0.5,float(gk+8)),0.).a)/(R*1.5),0.,1.);
+    float f=0.5-0.5*dot(w,uSunDir);float su=clamp(1.+(uObjA[i].y+R*0.5-S)/(R*1.5),0.,1.);
     g+=O.rgb*(uSunCol*(f*f*su)*1.4+amb*0.5)*ff;}
   /* in full sun a physical bleed drowns: lift it there so it still reads */
-  if(id==0&&uGiW>0.&&g.x+g.y+g.z>0.002){float S=textureLod(uGi,vec3((p.xz-gl.xy)/gl.z+0.5,float(gk+8)),0.).a;
-    g*=1.+3.*uGiW*(1.-smoothstep(1.,8.,S-p.y))*smoothstep(0.,0.5,dot(n,uSunDir));}
+  if(id==0&&uGiW>0.&&g.x+g.y+g.z>0.002)
+    g*=1.+3.*uGiW*(1.-smoothstep(1.,8.,S-p.y))*smoothstep(0.,0.5,dot(n,uSunDir));
   return g;}
 vec3 indirect(vec3 p,vec3 n,int id,float ao,bool hq){
   vec3 amb=ambient();float bou=clamp(dot(n,normalize(vec3(-uSunDir.x,0.,-uSunDir.z)+1e-4)),0.,1.);
@@ -1376,7 +1376,7 @@ function packObjects(){
 const GIMAT=[.75,.75,.35,.35,1,1,3.5,0,.8,.55];
 function giObjects(P){const O=P.giO=new Float32Array(64);let c=[0,0,0],n=0,r=0;const L=[];
   P.objs.slice(0,16).forEach((o,i)=>{const k=GIMAT[o.mat]??.8;if(o.mode===1||!k)return;const R=Math.cbrt(o.size[0]*o.size[1]*o.size[2])*(o.type==='tree'?.6:o.type==='cube'?1.15:o.type==='torus'||o.type==='pyramid'?.7:.95);
-    O.set([...hex2lin(o.color).map(v=>v*k),o.mat===6?-R:R],i*4);L.push([o.pos,R*(o.mat===6?14:7)]);c=add(c,o.pos);n++});
+    O.set([...hex2lin(o.color).map(v=>v*k),o.mat===6?-R:R],i*4);L.push([o.pos,R*(o.mat===6?14:6)]);c=add(c,o.pos);n++});
   if(n)c=mul(c,1/n);for(const [p,q] of L)r=Math.max(r,len(sub(p,c))+q);P.giB=[c[0],c[1],c[2],r]}
 let PK=null;function repack(){PK=packObjects();giObjects(PK)}
 function shaderIndexOf(uid){return PK.objs.findIndex(o=>o.uid===uid)}
