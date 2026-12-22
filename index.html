@@ -466,8 +466,8 @@ vec2 map(vec3 p,int oct){
   if(!gNoT){if(uBakeOn==1)h=bakedH(p.xz);else h=terrainH(p.xz,oct);}
   vec2 res=vec2(gNoT?1e9:(p.y-h)*uTStep,0.);float neg=1e9;
   for(int i=ZERO;i<uObjCount;i++){if(i==gIgnore||((gMask>>i)&1)==0)continue;
-    vec4 D=uObjD[i];int mode=int(D.x+.5);vec4 Bb=uObjB[i];float bnd=length(p-uObjA[i].xyz)-max(Bb.x,max(Bb.y,Bb.z))*1.8-(mode==2?D.y:0.);
-    float d=bnd>max(res.x,1.)?bnd:sdObj(i,p);
+    vec4 D=uObjD[i];int mode=int(D.x+.5);float bnd=length(p-uObjA[i].xyz)-D.z-(mode==2?D.y:0.);   /* v17: D.z = bounding radius of the real shape */
+    float d=bnd>max(res.x,1.)?bnd+(mode==2?D.y:0.):sdObj(i,p);   /* v17: a skipped blend shape keeps its full distance (it used to raise a ring of ground around it) */
     if(mode==1){neg=min(neg,d);}
     else if(mode==2){float k=max(D.y,0.01);float hh=clamp(0.5+0.5*(d-res.x)/k,0.,1.);if(d<res.x)res.y=float(i+1);res.x=mix(d,res.x,hh)-k*hh*(1.-hh);}
     else if(d<res.x)res=vec2(d,float(i+1));
@@ -479,7 +479,7 @@ vec2 map(vec3 p,int oct){
 // which can't be hit and can't shorten a step that matters (with many objects most of them are off the ray)
 // cone > 0 (prepass): the bound also grows by the cone's radius at that depth
 int rayMask(vec3 ro,vec3 rd,float cone){int m=0;
-  for(int i=ZERO;i<uObjCount;i++){vec4 B=uObjB[i],D=uObjD[i];float R=max(B.x,max(B.y,B.z))*1.8+(int(D.x+.5)==2?2.*D.y:0.)+1.;   // a blend skirt reaches one blend radius past map()'s bound
+  for(int i=ZERO;i<uObjCount;i++){vec4 D=uObjD[i];float R=D.z+(int(D.x+.5)==2?2.*D.y:0.)+1.;   // a blend skirt reaches one blend radius past map()'s bound
     vec3 oc=ro-uObjA[i].xyz;float bb=dot(oc,rd);R+=1.3*cone*(max(-bb,0.)+R);float q=bb*bb-dot(oc,oc)+R*R;if(q>=0.&&-bb+sqrt(q)>=0.)m|=1<<i;}
   return m;}
 // t0: a distance known to be empty along this ray (from the cone prepass), so the march can start there
@@ -518,24 +518,106 @@ vec3 calcNormal(vec3 p,float t,int id,int oct,bool fine){
   if(id==0){float h;if(uBakeOn==1)h=bakedH(p.xz);else h=terrainH(p.xz,lodOct(t));if(abs(p.y-h)<0.003*t+0.15)return terrNormal(p.xz,t,oct,uBakeOn==1&&!fine,h);}
   return mapNormal(p,t,lodOct(t));
 }
+/* ---------- v17 object shadows ----------
+   One model for every light: the light is a disc of angular radius w seen from the ground; an occluder whose silhouette
+   passes the ray at signed distance d (negative = the ray goes through it) and depth t hides a share of the disc that
+   depends on x = d/(w t) alone (-1 = all of it, 1 = none). So shadows are crisp where things touch and widen with the
+   distance to the caster, on both sides of the silhouette. Ellipsoids, boxes and cylinders give d and t in closed form
+   (own derivations, after Inigo Quilez's sphere/box soft shadows): no marching, no noise, no banding, the same answer in
+   live and refined frames. Other shapes, carved and blended groups are marched with the signed estimate.
+   Each returns (d, t); d = 1e9 when the shape is behind the start or past the light. o = start in the shape's own space. */
+int gSelf=-1;   /* a convex object can't shadow its own lit side: index to skip */
+float discVis(float x){x=clamp(x,-1.,1.);return 0.25*(1.+x)*(1.+x)*(2.-x);}
+vec2 shPick(float d,float t,float tN,float tF,float tmax){
+  return (d<0.?(tF>0.&&tN<tmax):(t>0.&&t<tmax))?vec2(d,t):vec2(1e9,1.);}
+vec2 shEll(vec3 o,vec3 L,vec3 r,float tmax){
+  vec3 a=o/r,e=L/r;float ie=1./dot(e,e),t=-dot(a,e)*ie;vec3 q=a+e*t;float k0=length(q),k1=length(q/r);
+  float d=k0<0.02?-min(r.x,min(r.y,r.z)):(k0-1.)*k0/k1;float hc=sqrt(max(1.-k0*k0,0.)*ie);
+  return shPick(d,t,t-hc,t+hc,tmax);}
+/* box: seen along L its outline is a hexagon; each pair of sides belongs to the edges along one axis */
+vec2 shBox(vec3 o,vec3 L,vec3 r,float tmax){
+  float rr=min(r.x,min(r.y,r.z))*0.08;r-=rr;   /* the same rounded edges as sdObj */
+  vec3 l=abs(L),so=o*vec3(L.x<0.?-1.:1.,L.y<0.?-1.:1.,L.z<0.?-1.:1.),il=1./max(l,1e-4);
+  vec3 t1=(-r-so)*il,t2=(r-so)*il;
+  vec3 cr=cross(so,l),l2=max(1.-l*l,1e-5),sg=vec3(cr.x<0.?-1.:1.,cr.y<0.?-1.:1.,cr.z<0.?-1.:1.);
+  vec3 dd=(abs(cr)-r.yzx*l.zxy-r.zxy*l.yzx)*inversesqrt(l2);
+  vec3 te=clamp(((sg*r.yzx-so.yzx)*l.yzx-(sg*r.zxy+so.zxy)*l.zxy)/l2,t1,t2);
+  vec2 dt=dd.x>dd.y?vec2(dd.x,te.x):vec2(dd.y,te.y);if(dd.z>dt.x)dt=vec2(dd.z,te.z);
+  return shPick(dt.x-rr,dt.y,max(t1.x,max(t1.y,t1.z)),min(t2.x,min(t2.y,t2.z)),tmax);}
+/* upright cylinder: outline = two straight sides (|u| = a) closed by two half ellipses */
+vec2 shCyl(vec3 o,vec3 L,float a,float h,float tmax){
+  float s2=max(dot(L.xz,L.xz),1e-4),is=inversesqrt(s2),c=abs(L.y);
+  float u=abs(o.z*L.x-o.x*L.z)*is,v=abs(o.y-L.y*dot(o,L))*is,hs=h*s2*is;
+  float ch=sqrt(max(a*a-u*u,0.)),cap=v-hs-c*ch,d;
+  if(u<a&&cap<0.)d=max(u-a,cap*ch/sqrt(ch*ch+c*c*u*u+1e-6));
+  else{vec2 e=vec2(a,a*max(c,0.03)),w=vec2(u,max(v-hs,0.));float k0=length(w/e);d=max(k0-1.,0.)*k0/length(w/(e*e));}
+  float sy=L.y<0.?-o.y:o.y,iy=1./max(c,1e-4),t0=(-h-sy)*iy,t1=(h-sy)*iy,tm=-dot(o.xz,L.xz)/s2;ch*=is;
+  return shPick(d,clamp(tm,t0,t1),max(tm-ch,t0),min(tm+ch,t1),tmax);}
+/* k = 1 / (angular radius of the light). gNoT = true: the terrain's share is known already (shadow map), objects only */
 float softShadow(vec3 ro,vec3 rd,float k,int steps,float tmax){
-  float res=1.,t=0.3;
-  if(gNoT){
-    // v10: the terrain's share comes from the shadow map, so march only the stretch of the ray that crosses
-    // an object's bounding sphere (none crossed: no march at all)
-    // v12: and only the objects whose bounds the ray crosses are evaluated at each step (gMask)
-    float a=1e9,b=-1.;int msk=0;
-    for(int i=ZERO;i<uObjCount;i++){vec4 B=uObjB[i],D=uObjD[i];int md=int(D.x+.5);
-      float R=max(B.x,max(B.y,B.z))*1.8+(md==2?2.*D.y:0.);vec3 oc=ro-uObjA[i].xyz;float bb=dot(oc,rd);float c=dot(oc,oc)-R*R;float q=bb*bb-c;
-      if(q<0.)continue;q=sqrt(q);if(-bb+q<0.)continue;msk|=1<<i;if(md==1)continue;a=min(a,-bb-q);b=max(b,-bb+q);}
-    if(b<0.)return 1.;t=max(t,a);tmax=min(tmax,b);gMask=msk;}
-  for(int i=ZERO;i<steps;i++){vec3 p=ro+rd*t;if(p.y>uMaxH&&rd.y>0.)break;
-    float h=map(p,t<60.?uTOct:max(uTOct-3,3)).x;res=min(res,k*h/t);if(res<0.002)return 0.;t+=clamp(h,0.4+t*0.015,110.);if(t>tmax)break;}
-  return clamp(res,0.,1.);
+  float vis=1.,w=1./k,a=1e9,b=-1.;int msk=0,all=0,cx=0;
+  if(uFx.x==1){
+    /* objects whose bounding sphere, widened by the light's cone, meets the ray */
+    for(int i=ZERO;i<uObjCount;i++){if(i==gSelf||i==gIgnore)continue;
+      vec4 D=uObjD[i];int md=int(D.x+.5);vec3 oc=uObjA[i].xyz-ro;float bb=dot(oc,rd),R=D.z+(md==2?2.*D.y:0.);
+      if(bb<-R||bb-R>tmax)continue;
+      float g=R+w*max(bb,0.),q=g*g-dot(oc,oc)+bb*bb;if(q<0.)continue;
+      if(md!=0)cx+=md==1?2:1;all|=1<<i;q=sqrt(q);if(md!=1){a=min(a,bb-q);b=max(b,bb+q);}}
+    /* a lone blob is an ellipsoid; carving, or blending with a neighbour, needs the real field */
+    bool grp=cx>1||(cx==1&&(all&(all-1))!=0);
+    if(b>0.&&grp)msk=all;
+    else if(b>0.){a=1e9;b=-1.;
+      for(int i=ZERO;i<uObjCount;i++){if(((all>>i)&1)==0)continue;
+        vec4 A=uObjA[i],B=uObjB[i];int ty=int(A.w+.5);
+        if(ty>2&&ty!=6){msk|=1<<i;float bb=dot(A.xyz-ro,rd),R=uObjD[i].z*1.05;a=min(a,bb-R);b=max(b,bb+R);continue;}
+        float c=cos(B.w),s=sin(B.w);mat2 M=mat2(c,s,-s,c);vec3 o=ro-A.xyz,L=rd;o.xz=M*o.xz;L.xz=M*L.xz;
+        vec2 dt=ty==1?shBox(o,L,B.xyz,tmax):ty==2?shCyl(o,L,B.x,B.y,tmax):shEll(o,L,B.xyz,tmax);
+        float wt=w*max(dt.y,0.02);
+        /* a caster that looks smaller than the light can't hide all of it (share = ratio of areas) */
+        vis=min(vis,1.-(1.-discVis(dt.x/wt))*min(1.,uObjD[i].w*uObjD[i].w/(wt*wt)));}
+      if(vis<0.004)return 0.;}
+  }
+  if(gNoT&&msk==0)return vis;
+  /* march the rest: signed distances, so the ray walks on inside the shape until the light is fully covered */
+  float res=1.,t=0.3,ph=1e9,mn=0.3;gMask=msk;
+  if(gNoT){t=max(t,a);tmax=min(tmax,b);mn=max(mn,0.7*(tmax-t)/float(steps));}
+  for(int i=ZERO;i<steps;i++){vec3 p=ro+rd*t;if(t>tmax||(p.y>uMaxH&&rd.y>0.))break;
+    float h=map(p,t<60.?uTOct:max(uTOct-3,3)).x;
+    /* closest approach triangulated from the last two spheres (Aaltonen, GDC 2018), outside the shape only */
+    float y=h>0.&&ph<1e8?h*h/(2.*ph):0.,dd=y<h?sqrt(max(h*h-y*y,0.))*sign(h):h;
+    res=min(res,dd/(w*max(t-y,0.02)));if(res<-1.)break;ph=h>0.?h:1e9;
+    t+=clamp(abs(h),mn+t*0.01,110.);}
+  return min(vis,discVis(res));
 }
-float calcAO(vec3 p,vec3 n,float sc,int taps){float o=0.,w=1.;int oct=max(uTOct-2,3);
-  for(int i=ZERO;i<taps;i++){float h=sc*(0.08+0.3*float(i));float d=map(p+n*h,oct).x;o+=(h-d)*w;w*=0.75;}
-  return clamp(1.-1.4*o/sc,0.,1.);}
+/* ---------- v17 ambient occlusion: objects by formula, creases from the height cache, one distance-field tap for contact ----------
+   1 = open. The same in live and refined frames (nothing here is sampled or depends on quality). */
+float calcAO(vec3 p,vec3 n,int id){
+  float ao=1.,hc=0.;int near=0;
+  for(int i=ZERO;i<uObjCount;i++){vec4 D=uObjD[i];if(D.x>0.5&&D.x<1.5)continue;
+    vec4 A=uObjA[i];vec3 v=A.xyz-p;float l2=dot(v,v),R=D.z,ra=D.w;if(l2>R*R*36.)continue;
+    float l=sqrt(l2),hi=0.3*ra;
+    float nr=clamp(1.-(l-R)/hi,0.,1.);if(nr>0.&&(id!=i+1||(A.w>2.5&&A.w<5.5&&A.w!=4.)||A.w>6.5)){near|=1<<i;hc=max(hc,hi*nr);}
+    if(id==i+1)continue;
+    /* sphere occlusion (Quilez's approximation of the horizon-clipped formula); tall shapes use the nearest sphere along their axis */
+    float sy=uObjB[i].y;v.y+=A.w>6.5?0.35*sy:A.w>3.5&&A.w<4.5?-0.3*sy:0.;
+    float sg=A.w>2.5&&A.w<4.5||A.w>6.5?0.:max(sy-ra,0.);v.y-=clamp(v.y,-sg,sg);
+    l2=max(dot(v,v),1e-3);float h2=l2/(ra*ra);float o=clamp(0.5*(dot(n,v)/ra+1.)/h2,0.,1.);
+    ao*=1.-o*sqrt(o)*(1.-smoothstep(12.,36.,h2));}
+  if(near!=0){gNoT=true;gMask=near;float d=map(p+n*hc,3).x;gNoT=false;gMask=-1;
+    float o=clamp(1.-1.5*d/hc,0.,1.);ao*=1.-0.5*o;}
+  if(uBakeOn==1){
+    if(id==0){
+      /* creases: how far the smoothed ground (two coarser cache layers) lies above the point */
+      vec4 L;float m;int k=bakePick(p.xz,L,m);int k1=max(k,2),k2=min(max(k1+2,5),7);vec4 A=bakeL(k1),B=bakeL(k2);
+      float c1=(textureLod(uBake,vec3((p.xz-A.xy)/A.z+0.5,float(k1)),0.).r-p.y)*1024./A.z;
+      float c2=(textureLod(uBake,vec3((p.xz-B.xy)/B.z+0.5,float(k2)),0.).r-p.y)*1024./B.z;
+      /* on average flat ground keeps about 0.4 and steep ground 0.8 (v16's balance, which the palettes were tuned to) */
+      ao*=clamp(mix(0.78,0.37,smoothstep(0.45,0.95,n.y))-0.5*c1-0.6*c2,0.08,1.);
+    }else{
+      /* an object's foot darkens toward the ground it stands on */
+      float ra=uObjD[id-1].w;ao*=1.-0.6*exp(-max(p.y-bakedH(p.xz),0.)/(0.3*ra))*clamp(1.-n.y,0.,1.);}
+  }else if(id==0)ao*=0.45;
+  return ao;}
 
 /* ---------- sky, clouds, fog ---------- */
 vec3 ambient(){return mix(uHorizon,uZenith,0.6)*0.9+0.01;}
@@ -758,34 +840,38 @@ vec3 specLight(Mat m,vec3 n,vec3 rd,vec3 L,vec3 rad,float dif,float sh){
 vec3 liveRefl(vec3 ro,vec3 rd,float rough){return sky(rd,false);}
 vec3 surfBasic(vec3 p,vec3 n,vec3 rd,int id,float tcam,bool hq,int shSteps,out Mat m){
   m=getMat(id,p,n);
-  float ao=calcAO(p,n,6.,hq?5:3);
+  float ao=calcAO(p,n,id);
   vec3 col=m.alb*indirect(p,n,id,ao,hq)*(1.-m.metal);
+  /* v17: spheres, boxes, cylinders and pyramids are convex: their lit side needs no shadow ray against themselves
+     (unless something is carved or blended) */
+  gSelf=-1;
+  if(id>0){int ty=int(uObjA[id-1].w+.5);if(ty<3||ty==4||ty==6)gSelf=id-1;
+    for(int i=ZERO;i<uObjCount;i++)if(uObjD[i].x>0.5)gSelf=-1;}
   // direct light: the sun (li = -1), then up to 4 point lights. One loop, so softShadow is compiled once here.
   for(int li=ZERO-1;li<uLightCount;li++){
-    vec3 L,rad;float tmax=4000.,k=hq?48.:10.;int st=shSteps;
+    vec3 L,rad;float tmax=4000.,w=uDiscSize*1.6;int st=shSteps;
     if(li<0){L=uSunDir;rad=uSunCol;
-      if(hq){vec3 tt=normalize(cross(L,vec3(0.001,1,0)));vec3 bb=cross(L,tt);vec2 sr=ldSample(2);float a=sr.x*6.2832,r=sqrt(sr.y)*uDiscSize*1.6;L=normalize(L+(tt*cos(a)+bb*sin(a))*r);}
     }else{
       vec4 A=uLightA[li],B=uLightB[li];vec3 lv=A.xyz-p;float d2=dot(lv,lv);float d=sqrt(d2);
       float win=clamp(1.-pow(d/A.w,4.),0.,1.);if(win<=0.)continue;
-      if(hq){vec2 sr=ldSample(3);float z=sr.x*2.-1.,a=sr.y*6.2832,s=sqrt(1.-z*z);lv+=vec3(s*cos(a),z,s*sin(a))*B.w;d=length(lv);}
       L=lv/d;rad=B.rgb*win*win*(A.w*A.w*0.06)/(d2+A.w*A.w*0.002);
-      tmax=d-B.w;k=hq?24.:8.;st=hq?40:0;
+      tmax=d-B.w;w=clamp(B.w/d,0.01,0.7);
     }
     float dif=clamp(dot(n,L),0.,1.);if(dif<0.001)continue;
     float sh=1.;gNoT=false;
     if(li<0&&uShadOn==1){
       // v10: terrain shadow from the shadow map: one lookup instead of a march. Ground points use the stored
-      // soft visibility (the same soft edge refining gives, so moving frames now match the finished picture);
-      // points above the ground (objects) test against the blocking height. Objects still cast shadows by a short march.
+      // soft visibility; points above the ground (objects) test against the blocking height. Objects add theirs below.
       sh=terrSun(p,n,id,tcam);
       gNoT=true;
       if(uObjCount==0||sh<0.002||uFx.x==0)st=0;}
-    if(st>0)sh*=softShadow(p+n*(0.0015*tcam+0.25),L,k,st,tmax);gNoT=false;gMask=-1;
+    else if(uBakeOn!=1&&li>=0&&!hq)gNoT=true;   /* no height cache yet: live frames leave the ground out of lamp shadows */
+    if(st>0)sh*=softShadow(p+n*(0.0015*tcam+0.25),L,1./w,st,tmax);gNoT=false;gMask=-1;
     if(li<0&&uFx.y==1)sh*=cloudSun(p,L);
     col+=m.alb*rad*dif*sh*(1.-m.metal);
     col+=specLight(m,n,rd,L,rad,dif,sh);
   }
+  gSelf=-1;
   col+=m.emit;
   return col;
 }
@@ -1250,7 +1336,7 @@ function packObjects(){
   const A=new Float32Array(64),B=new Float32Array(64),C=new Float32Array(64),Dd=new Float32Array(64),M=new Float32Array(16),LA=new Float32Array(16),LB=new Float32Array(16);
   let maxH=0;
   objs.forEach((o,i)=>{if(i>=16)return;A.set([o.pos[0],o.pos[1],o.pos[2],TYPES[o.type]],i*4);B.set([o.size[0],o.size[1],o.size[2],o.rot*D2R],i*4);
-    const c=hex2lin(o.color);C.set([c[0],c[1],c[2],o.mat],i*4);Dd.set([o.mode,o.blend,0,0],i*4);
+    const c=hex2lin(o.color);C.set([c[0],c[1],c[2],o.mat],i*4);Dd.set([o.mode,o.blend,...objBound(o.type,o.size)],i*4);
     if(o.mode!==1)maxH=Math.max(maxH,o.pos[1]+Math.max(o.size[0],o.size[1],o.size[2])*1.6+(o.mode===2?o.blend:0))});
   mts.forEach((m,i)=>{if(i<4)M.set([m.x,m.z,m.radius,m.height],i*4)});
   lts.forEach((l,i)=>{if(i>=4)return;LA.set([l.pos[0],l.pos[1],l.pos[2],l.range],i*4);const c=hex2lin(l.color);LB.set([c[0]*l.intensity,c[1]*l.intensity,c[2]*l.intensity,l.size],i*4)});
@@ -1260,6 +1346,20 @@ function packObjects(){
   maxH=Math.max(maxH,th)+4;
   return {A,B,C,D:Dd,M,LA,LB,nObj:Math.min(objs.length,16),nMt:Math.min(mts.length,4),nLt:Math.min(lts.length,4),maxH,objs,mts,lts};
 }
+// v17: per object, what the shader needs to skip it early: [0] radius of a sphere around pos that holds the whole surface
+// (blend skirts are added in the shader), [1] radius of the sphere that stands in for it in ambient occlusion.
+function objBound(type,[x,y,z]){const g=Math.cbrt(x*y*z),h=Math.sqrt(x*z);
+  // farthest point of an ellipsoid (radii r, centre o) whose surface is pushed out by up to e, measured the way sdEll measures it
+  const ell=(r,e,o=[0,0,0])=>{let R=0;for(let i=0;i<=24;i++)for(let j=0;j<32;j++){const a=i/24*Math.PI,b=j/16*Math.PI,s=[Math.sin(a)*Math.cos(b),Math.cos(a),Math.sin(a)*Math.sin(b)];
+    const l=1+e*Math.hypot(s[0]/r[0],s[1]/r[1],s[2]/r[2]);R=Math.max(R,Math.hypot(o[0]+l*r[0]*s[0],o[1]+l*r[1]*s[1],o[2]+l*r[2]*s[2]))}return R*1.02};
+  if(type==='cube')return [Math.hypot(x,y,z),1.15*Math.min(g,h)];
+  if(type==='cylinder')return [Math.hypot(x,y),1.05*Math.min(Math.cbrt(x*x*y),x)];
+  if(type==='torus')return [x+y,.8*x];
+  if(type==='pyramid')return [Math.hypot(x,x,y),.8*Math.cbrt(x*x*y)];
+  if(type==='tree'){let R=Math.max(1.02*Math.hypot(.21*x,y),ell([x*.6,y*.38,x*.6],.135*x,[0,y*.5,0]));   // trunk, top lobe, three side lobes; .135 x = what their smooth joins can add
+    for(let j=0;j<3;j++){const a=j*2.094+.6;R=Math.max(R,ell([x*.48,y*.3,x*.48],.135*x,[Math.cos(a)*x*.5,y*(.12+.1*j),Math.sin(a)*x*.5]))}return [R,.68*x]}
+  if(type==='rock')return [ell([x,y,z],.356*x),Math.min(g,h)];   // .356 x = the most its noise can add
+  return [Math.max(x,y,z),Math.min(g,h)]}
 let PK=null;function repack(){PK=packObjects()}
 function shaderIndexOf(uid){return PK.objs.findIndex(o=>o.uid===uid)}
 
