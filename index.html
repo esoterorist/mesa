@@ -1911,7 +1911,10 @@ function packObjects(){
 }
 // v17: per object, what the shader needs to skip it early: [0] radius of a sphere around pos that holds the whole surface
 // (blend skirts are added in the shader), [1] radius of the sphere that stands in for it in ambient occlusion.
-function objBound(type,[x,y,z]){const g=Math.cbrt(x*y*z),h=Math.sqrt(x*z);
+// (remembered per shape and size: dragging one tree otherwise re-measures all of them every frame)
+const boundMemo=new Map();
+function objBound(type,size){const k=type+size.slice(0,3);let b=boundMemo.get(k);if(!b){if(boundMemo.size>400)boundMemo.clear();boundMemo.set(k,b=measureBound(type,size))}return b}
+function measureBound(type,[x,y,z]){const g=Math.cbrt(x*y*z),h=Math.sqrt(x*z);
   // farthest point of an ellipsoid (radii r, centre o) whose surface is pushed out by up to e, measured the way sdEll measures it
   const ell=(r,e,o=[0,0,0])=>{let R=0;for(let i=0;i<=24;i++)for(let j=0;j<32;j++){const a=i/24*Math.PI,b=j/16*Math.PI,s=[Math.sin(a)*Math.cos(b),Math.cos(a),Math.sin(a)*Math.sin(b)];
     const l=1+e*Math.hypot(s[0]/r[0],s[1]/r[1],s[2]/r[2]);R=Math.max(R,Math.hypot(o[0]+l*r[0]*s[0],o[1]+l*r[1]*s[1],o[2]+l*r[2]*s[2]))}return R*1.02};
@@ -3392,7 +3395,7 @@ window.__mesa={bench,hm:{export:exportHeightmap,import:importHeightmap,decodePNG
   set:(path,v)=>{const ks=path.split('.');let o=S;while(ks.length>1)o=o[ks.shift()];o[ks[0]]=v;changed();return v},
   terrainH:(x,z,o)=>terrainH(x,z,o),runFilter,select,
   render:{start:(o={})=>{Object.assign(S.render.out,o);startRender();return outDims()},cancel:cancelRender,state:()=>rj?{state:rj.state,f:rj.f||0,ti:rj.ti,tiles:rj.tiles.length,k:rj.k}:null,last:()=>window.__mesaLast||null,dims:outDims,estimate:outEstimate,toHalf},
-  info:()=>({gi:giReady(),bakeAvailable:!off(P_BAKE),bakeOK,shadowMap:shadOK,bakeFloat32:!!extFL,acc32:acc[0]&&W*H<=5e6&&!!extFL,adaptive:S.render.adaptive!==false&&!!extF,prepassAvailable:!off(P_PREB),pickAsync:!off(P_PICK),lite:LITE,gpu:gpuName(),stripN,scale,refineScale,spf,gpuLive:gpuT.live,gpuRef:gpuT.ref,timer:!!extT&&!gpuT.off,repro:!off(P_REPRO)&&S.render.repro!==false})};
+  info:()=>({picture:boot.pic,built:boot.main(),gi:giReady(),bakeAvailable:!off(P_BAKE),bakeOK,shadowMap:shadOK,bakeFloat32:!!extFL,acc32:acc[0]&&W*H<=5e6&&!!extFL,adaptive:S.render.adaptive!==false&&!!extF,prepassAvailable:!off(P_PREB),pickAsync:!off(P_PICK),lite:LITE,gpu:gpuName(),stripN,scale,refineScale,spf,gpuLive:gpuT.live,gpuRef:gpuT.ref,timer:!!extT&&!gpuT.off,repro:!off(P_REPRO)&&S.render.repro!==false})};
 }
 </script>
 </body>
