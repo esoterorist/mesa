@@ -477,6 +477,8 @@ int bakePick(vec2 x,out vec4 L,out float m){
   if(m>=0.97&&k<7){k++;L=bakeL(k);q=abs(x-L.xy)*2./L.z;m=max(q.x,q.y);}
   if(m>=0.97&&k<7){k++;L=bakeL(k);q=abs(x-L.xy)*2./L.z;m=max(q.x,q.y);}
   if(m>=0.97)m=1.;return k;}
+/* the cache layer under the point being shaded, looked up once per surface (surfBasic, GIRAD) and shared */
+vec4 gPL;float gPM;int gPK;
 float bakedH(vec2 x){
   // v12: one fetch. The cross-fade into the next, coarser layer near each layer's edge (so the land has no step
   // where layers meet) is baked into the layer itself (BAKE below), instead of a second fetch on every march step.
@@ -495,11 +497,12 @@ vec2 shadLayer(vec2 x,vec4 L,int k){
   return r;}
 /* the cascades at x: (height below which the sun is blocked, how much of the sun disc the ground there sees).
    uShadSun.z = how far the sun rose since the moment baked, .w = 1/disc radius */
-vec2 shadSample(vec2 x){
-  vec4 L;float m;int k=bakePick(x,L,m);vec2 r=shadLayer(x,L,k);
+vec2 shadAt(vec2 x,vec4 L,float m,int k){
+  vec2 r=shadLayer(x,L,k);
   if(k<7&&m>0.8)r=mix(r,shadLayer(x,bakeL(k+1),k+1),smoothstep(0.8,0.97,m));
   return vec2(r.x,smoothstep(-1.,1.,(uShadSun.z-r.y)*uShadSun.w));
 }
+vec2 shadSample(vec2 x){vec4 L;float m;int k=bakePick(x,L,m);return shadAt(x,L,m,k);}
 
 #endif
 #ifndef NOGEOM
@@ -538,6 +541,7 @@ vec2 map(vec3 p,int oct){
   if(!gNoT){if(BAKE_ON)h=bakedH(p.xz);else h=terrainH(p.xz,oct);}
 #endif
   vec2 res=vec2(gNoT?1e9:(p.y-h)*uTStep,0.);float neg=1e9;
+  if(gMask==0)return res;   /* most rays meet no object at all */
   for(int i=ZERO;i<uObjCount;i++){if(i==gIgnore||((gMask>>i)&1)==0)continue;
     vec4 D=uObjD[i];int mode=int(D.x+.5);float bnd=length(p-uObjA[i].xyz)-D.z-(mode==2?D.y:0.);   /* v17: D.z = bounding radius of the real shape */
     float d=bnd>max(res.x,1.)?bnd+(mode==2?D.y:0.):sdObj(i,p);   /* v17: a skipped blend shape keeps its full distance (it used to raise a ring of ground around it) */
@@ -696,7 +700,7 @@ float calcAO(vec3 p,vec3 n,int id){
   if(BAKE_ON){
     if(id==0){
       /* creases: how far the smoothed ground (two coarser cache layers) lies above the point */
-      vec4 L;float m;int k=bakePick(p.xz,L,m);int k1=max(k,2),k2=min(max(k1+2,5),7);vec4 A=bakeL(k1),B=bakeL(k2);
+      int k1=max(gPK,2),k2=min(max(k1+2,5),7);vec4 A=bakeL(k1),B=bakeL(k2);
       float c1=(textureLod(uBake,vec3((p.xz-A.xy)/A.z+0.5,float(k1)),0.).r-p.y)*1024./A.z;
       float c2=(textureLod(uBake,vec3((p.xz-B.xy)/B.z+0.5,float(k2)),0.).r-p.y)*1024./B.z;
       /* on average flat ground keeps about 0.4 and steep ground 0.8 (v16's balance, which the palettes were tuned to) */
@@ -852,8 +856,8 @@ struct Mat{vec3 alb;float metal;float rough;vec3 emit;vec3 f0;int kind;};
 // Also returns the broad slope (y of the smoothed surface's normal, from two more fetches in the finer of the two).
 vec2 terrHollow(vec2 x,float y,float ny){
   if(!BAKE_ON)return vec2(0.,ny);
-  vec4 L;float m;int k=bakePick(x,L,m);if(m>=1.)return vec2(0.,ny);
-  int k1=max(k,4),k2=min(k1+2,7);vec4 A=uBakeL[k1],B=uBakeL[k2];
+  if(gPM>=1.)return vec2(0.,ny);
+  int k1=max(gPK,4),k2=min(k1+2,7);vec4 A=uBakeL[k1],B=uBakeL[k2];
   vec2 u=(x-A.xy)/A.z+0.5;float e=1./1024.;float z1=float(k1);
   float h1=textureLod(uBake,vec3(u,z1),0.).r,h2=textureLod(uBake,vec3((x-B.xy)/B.z+0.5,float(k2)),0.).r;
   float hx=textureLod(uBake,vec3(u+vec2(e,0),z1),0.).r,hz=textureLod(uBake,vec3(u+vec2(0,e),z1),0.).r;
@@ -869,11 +873,11 @@ vec3 terrainAlbedo(vec3 p,vec3 n,out float spec){
   float tc=length(p-uCamPos);float fp=max(tc*2.*tan(uFov*0.5)/uRes.y,1e-3);
   /* fade for a feature with this many cycles per metre: 1 when resolved, 0 at the pixel's Nyquist limit */
   #define FADE(f) (1.-smoothstep(0.12,0.45,fp*(f)))
-  float pM=noised(p.xz*0.0055+vec2(13.1,4.7)).x;float pm=noised(M2*p.xz*0.021+vec2(2.3,8.9)).x*FADE(0.021);
+  float pM=noised(p.xz*0.0055+vec2(13.1,4.7)).x;float pm=FADE(0.021);if(pm>0.)pm*=noised(M2*p.xz*0.021+vec2(2.3,8.9)).x;   /* (a faded-out noise isn't worth making) */
   float pat=pM*0.6+pm*0.4;
-  float nz=noised(p.xz*0.045).x*FADE(0.045);
-  float f2=FADE(0.4);float nz2=noised(p.xz*0.4+p.y*0.1).x*f2;
-  float nz3=0.;if(HQ){nz3=noised(M2*p.xz*1.7).x*FADE(1.7);}
+  float nz=FADE(0.045);if(nz>0.)nz*=noised(p.xz*0.045).x;
+  float f2=FADE(0.4);float nz2=0.;if(f2>0.)nz2=noised(p.xz*0.4+p.y*0.1).x*f2;
+  float nz3=0.;if(HQ){nz3=FADE(1.7);if(nz3>0.)nz3*=noised(M2*p.xz*1.7).x;}
   vec2 th=terrHollow(p.xz,p.y,slope);float hol=clamp(th.x*0.16,-1.,1.);
   /* plant cover follows the broad slope more than the fine (gully-carved) one: small rills stay covered */
   float vs=mix(slope,max(slope,th.y),0.65);
@@ -887,7 +891,7 @@ vec3 terrainAlbedo(vec3 p,vec3 n,out float spec){
   float sub=sin(p.y*1.9+sw*3.)*f2;
   vec3 rock=mix(uCRock,uCRock2,smoothstep(0.1,0.95,strata)*0.9)*(0.86+0.12*nz2+0.05*sub+0.06*nz3);
   float bf=FADE(0.16);rock*=mix(vec3(1.06,0.99,0.9),vec3(0.93,0.98,1.06),band*bf*0.8+0.2*pM+0.1)*(1.+0.22*(hash2(vec2(bi,3.7))-0.5)*bf);
-  float streak=noised(vec2(p.x+p.z,p.x-p.z)*0.18).x*FADE(0.18);
+  float streak=0.;if(slope<0.65){streak=FADE(0.18);if(streak>0.)streak*=noised(vec2(p.x+p.z,p.x-p.z)*0.18).x;}   /* steep faces only */
   rock*=1.-0.22*smoothstep(0.65,0.2,slope)*smoothstep(-0.1,0.6,streak)*(0.5+0.5*smoothstep(-0.3,0.5,hol));
   rock*=0.92+0.16*ridge*smoothstep(0.75,0.4,slope);
   /* scree: pale broken rock on mid slopes below cliffs (concave ground) */
@@ -948,7 +952,7 @@ Mat getMat(int id,vec3 p,vec3 n){
 }
 /* ===== v17 seam: terrain sun visibility from the shadow cascades (owner: cascades) ===== */
 float terrSun(vec3 p,vec3 n,int id,float tcam){
-  vec2 ss=shadSample(p.xz);
+  vec2 ss=shadAt(p.xz,gPL,gPM,gPK);
   if(id==0)return ss.y;
   /* above the ground (objects): against the blocking height, softer the higher the shadow stands over the land */
   float w=0.4+0.002*tcam+min(4.*max(ss.x-bakedH(p.xz),0.),600.)/uShadSun.w;return clamp(1.+(p.y-ss.x)/w,0.,1.);
@@ -1170,6 +1174,7 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
 #endif
 }
 vec3 surfBasic(vec3 p,vec3 n,vec3 rd,int id,float tcam,bool hq,int shSteps,out Mat m){
+  if(BAKE_ON)gPK=bakePick(p.xz,gPL,gPM);
   m=getMat(id,p,n);
   float ao=calcAO(p,n,id);
   vec3 col=m.alb*indirect(p,n,id,ao,hq)*(1.-m.metal);
@@ -1421,6 +1426,7 @@ void main(){ZERO=min(uFrame,0);vec2 x=uBakeDst.xy+(gl_FragCoord.xy/uRes-0.5)*uBa
   vec3 L=uSunDir;float cth=max(length(L.xz),1e-3);vec2 d=L.xz/cth;float tn=max(L.y,0.005)/cth;
   float S=h,am=1.,u=c*1.5;
   for(int i=ZERO;i<28;i++){if(uMaxH-u*tn<=S||u>6000.)break;float hb=giH(x+d*u,u);S=max(S,hb-u*tn);am=min(am,(h+c*0.3+u*tn-hb)/u);u*=1.28;}
+  gPK=bakePick(x,gPL,gPM);
   float vis=smoothstep(-0.02,0.06,am);float sp;vec3 alb;
   if(uWaterOn==1&&h<uWaterLevel){alb=uWaterCol*0.35+0.03;n=vec3(0,1,0);}else alb=terrainAlbedo(vec3(x.x,h,x.y),n,sp);
   if(uFx.y==1)vis*=cloudSun(vec3(x.x,h,x.y),L);
@@ -1721,7 +1727,7 @@ const SN=512;let shadTex=null,shadFb=null,shadOK=false,shadNext=0,shadGen=0,shad
 const SU=[[0,0,2],[0,1,2],[1,0,2],[1,1,2],[2,0,2],[2,1,2],[3,0,2],[3,1,2],[4,0,1],[5,0,1],[6,0,1],[7,0,1]];
 // per layer: newest slot, the tick it was finished, how many ticks to slide over to it, what it was baked for
 const shadL=Array.from({length:BL},()=>({slot:0,t:-1e9,n:6,key:'',next:null,sun:[null,null]})),shadEl=[];   // shadEl: recent sun elevations
-if(extF){shadTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D_ARRAY,shadTex);gl.texStorage3D(gl.TEXTURE_2D_ARRAY,1,extFL?gl.RG32F:gl.RG16F,SN,SN,BL*2);
+if(extF){shadTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D_ARRAY,shadTex);gl.texStorage3D(gl.TEXTURE_2D_ARRAY,1,gl.RG16F,SN,SN,BL*2);
   gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);shadFb=gl.createFramebuffer()}
 
