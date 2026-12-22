@@ -1081,7 +1081,11 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
             /* the centre must be the very spot; the smear may cross a skyline (that is what it is for) but not pick up things in front */
             float g=j!=1&&wat&&kd!=1?0.25*step(min(de*0.6,600.),h.a):(one?1.:j==1?0.5:0.25)*(kd==3?step(3e4,h.a):1.-smoothstep(tol,tol*1.6,abs(h.a-de)));if(j==1)gc=g;
             hc+=g*min(h.rgb,vec3(6.));ws+=g;}
-          if(ws>0.){hc=max(hc/ws-a1.xyz,0.)/a1.w;hw=ed*smoothstep(0.15,0.45,gc);}}}}
+          if(ws>0.){hc/=ws;
+            /* the sky carries no haze of the way to it (see fogParams), only the height fog from the eye up: swap that for the fog from here up.
+               Taking haze off it as well drew a dark line where water meets the horizon */
+            if(kd==3){vec4 e0=airLite(uCamPos,rd,1e9),e1=airLite(ro,rd,1e9);hc=max(hc-e0.xyz,0.)/max(e0.w,0.3)*e1.w+e1.xyz;}
+            else hc=max(hc-a1.xyz,0.)/a1.w;hw=ed*smoothstep(0.15,0.45,gc);}}}}
     vec3 fc=vec3(0);
     if(hw<0.99){
       vec3 alb,n=vec3(0,1,0);float vis=1.;
