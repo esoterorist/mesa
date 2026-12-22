@@ -346,6 +346,19 @@ out vec4 fragColor;
 #else
 #define HQ (uQuality==1)
 #endif
+/* v17: which parts of this file a program needs. Bakes carry no objects, helpers no shading: less to compile on a first visit.
+   BAKED = the height cache is known to be there, so the fractal terrain drops out of every march (P_LIVEB, P_SCENEB, P_PREB) */
+#if defined(BAKE)||defined(SHADOW)||defined(CLOUDMAP)
+#define NOGEOM
+#endif
+#if defined(NOGEOM)||defined(PICK)||defined(PREPASS)
+#define NOSHADE
+#endif
+#ifdef BAKED
+#define BAKE_ON true
+#else
+#define BAKE_ON (uBakeOn==1)
+#endif
 const mat2 M2=mat2(0.8,-0.6,0.6,0.8);
 int gIgnore=-1;bool gNoT=false;int gMask=-1;   // v12: bit i set = object i can matter for the current ray
 float gDepth=1e5;   // primary hit distance (live frames store it for reprojection)
@@ -376,12 +389,15 @@ vec3 noised(vec2 x){
   float k1=b-a,k2=c-a,k4=a-b-c+d;
   return vec3(-1.+2.*(a+k1*u.x+k2*u.y+k4*u.x*u.y),2.*du*vec2(k1+k4*u.y,k2+k4*u.x));
 }
+#ifndef NOGEOM
 float noise3(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);
   return mix(mix(mix(hash3(i),hash3(i+vec3(1,0,0)),f.x),mix(hash3(i+vec3(0,1,0)),hash3(i+vec3(1,1,0)),f.x),f.y),
              mix(mix(hash3(i+vec3(0,0,1)),hash3(i+vec3(1,0,1)),f.x),mix(hash3(i+vec3(0,1,1)),hash3(i+vec3(1,1,1)),f.x),f.y),f.z)*2.-1.;}
 float fbm3(vec3 p){float a=0.,b=0.5;for(int i=ZERO;i<4;i++){a+=b*noise3(p);p=p*2.03+vec3(1.7,9.2,3.1);b*=0.5;}return a;}
+#endif
 float fbm2(vec2 p,int o){float a=0.,b=0.5;for(int i=ZERO;i<o;i++){a+=b*noised(p).x;p=M2*p*2.02;b*=0.5;}return a;}
 
+#if !defined(SHADOW)&&!defined(CLOUDMAP)
 /* ---------- terrain: fractal height function (fBm with derivative erosion) ---------- */
 // also returns the gradient of the fBm (approximate: the erosion denominator is treated as constant),
 // which steers the gully filter below
@@ -433,6 +449,7 @@ float terrainH(vec2 x,int oct){
 // octaves worth evaluating for shading at distance t: stop once a octave's features are smaller than a pixel
 int fineOct(float t){float fp=max(t*2.*tan(uFov*0.5)/uRes.y,1e-3);return clamp(int(log2(1./(uTScale*fp)))+2,3,min(uTOct+3,14));}
 int lodOct(float t){return clamp(uTOct-int(max(0.,log2(t*0.006+1e-4))),3,uTOct);}
+#endif
 // Terrain cache (geometry clipmap, after Losasso & Hoppe 2004 / Asirvatham & Hoppe, GPU Gems 2 ch. 2): the full
 // height function is baked into 8 nested 1024^2 layers centred on the camera (600 m ... 77 km). Marching, shadows,
 // AO and the prepass then cost one or two texture reads per step instead of the whole fractal.
@@ -452,6 +469,7 @@ float bakedH(vec2 x){
   // where layers meet) is baked into the layer itself (BAKE below), instead of a second fetch on every march step.
   vec4 L;float m;int k=bakePick(x,L,m);return textureLod(uBake,vec3((x-L.xy)/L.z+0.5,float(k)),0.).r;
 }
+#ifndef NOSHADE
 /* v17 cascaded sun shadows for the terrain: one 512^2 layer per cache layer, two slots each (array layers k and k+8).
    Texel = (S, c): S = height below which the sun is blocked, c = horizon angle toward the sun minus the sun's elevation
    (a one-azimuth horizon map, after Max 1988). Angles interpolate, finished visibility does not: the edge is found here,
@@ -470,6 +488,8 @@ vec2 shadSample(vec2 x){
   return vec2(r.x,smoothstep(-1.,1.,(uShadSun.z-r.y)*uShadSun.w));
 }
 
+#endif
+#ifndef NOGEOM
 /* ---------- objects ---------- */
 float sdEll(vec3 p,vec3 r){float k0=length(p/r);float k1=length(p/(r*r));return k0*(k0-1.)/max(k1,1e-6);}
 float sdPyr(vec3 p,float h){float m2=h*h+0.25;p.xz=abs(p.xz);p.xz=(p.z>p.x)?p.zx:p.xz;p.xz-=0.5;
@@ -499,7 +519,11 @@ float sdObj(int i,vec3 p){
 vec2 map(vec3 p,int oct){
   // terrain (cached heights: one fetch) + up to 16 SDF objects. gNoT (shadow map in use): the terrain is left out.
   float h=-1e5;
-  if(!gNoT){if(uBakeOn==1)h=bakedH(p.xz);else h=terrainH(p.xz,oct);}
+#ifdef BAKED
+  if(!gNoT)h=bakedH(p.xz);
+#else
+  if(!gNoT){if(BAKE_ON)h=bakedH(p.xz);else h=terrainH(p.xz,oct);}
+#endif
   vec2 res=vec2(gNoT?1e9:(p.y-h)*uTStep,0.);float neg=1e9;
   for(int i=ZERO;i<uObjCount;i++){if(i==gIgnore||((gMask>>i)&1)==0)continue;
     vec4 D=uObjD[i];int mode=int(D.x+.5);float bnd=length(p-uObjA[i].xyz)-D.z-(mode==2?D.y:0.);   /* v17: D.z = bounding radius of the real shape */
@@ -518,6 +542,7 @@ int rayMask(vec3 ro,vec3 rd,float cone){int m=0;
   for(int i=ZERO;i<uObjCount;i++){vec4 D=uObjD[i];float R=D.z+(int(D.x+.5)==2?2.*D.y:0.)+1.;   // a blend skirt reaches one blend radius past map()'s bound
     vec3 oc=ro-uObjA[i].xyz;float bb=dot(oc,rd);R+=1.3*cone*(max(-bb,0.)+R);float q=bb*bb-dot(oc,oc)+R*R;if(q>=0.&&-bb+sqrt(q)>=0.)m|=1<<i;}
   return m;}
+#ifndef PREPASS
 // t0: a distance known to be empty along this ray (from the cone prepass), so the march can start there
 vec2 march(vec3 ro,vec3 rd,float tmax,int steps,bool hq,float t0){
   float t=t0;
@@ -530,7 +555,7 @@ vec2 march(vec3 ro,vec3 rd,float tmax,int steps,bool hq,float t0){
     vec3 p=ro+rd*t;
     if(t>tmax||(p.y>uMaxH&&rd.y>0.))return vec2(-1);
     float eps=(hq?0.0004:0.0011)*t+0.002;
-    vec2 r=map(p,uBakeOn==1?3:lodOct(t));   /* v16: the octave count only matters off the cache: skip its log2 per step */
+    vec2 r=map(p,BAKE_ON?3:lodOct(t));   /* v16: the octave count only matters off the cache: skip its log2 per step */
     if(r.x<eps){if(first&&backs<3){backs++;t*=0.75;continue;}
       // overshot into the rock (steep cliffs): interpolate back to the surface between the last two samples
       // (linear/secant refinement, as in Inigo Quilez's terrain-marching article). Stops dark, self-shadowed patches.
@@ -541,6 +566,8 @@ vec2 march(vec3 ro,vec3 rd,float tmax,int steps,bool hq,float t0){
   if(lastD<t*0.02&&t<tmax)return vec2(t,id);
   return vec2(-1);
 }
+#endif
+#ifndef NOSHADE
 vec3 mapNormal(vec3 p,float t,int oct){float e=0.0006*t+0.01;vec3 n=vec3(0);
   for(int i=ZERO;i<4;i++){vec3 k=0.5773*(2.*vec3(float(((i+3)>>1)&1),float((i>>1)&1),float(i&1))-1.);n+=k*map(p+k*e,oct).x;}
   return normalize(n);}
@@ -551,7 +578,7 @@ vec3 terrNormal(vec2 x,float t,int oct,bool useB,float h0){float e=useB?0.0015*t
   return normalize(vec3(hs[0]-hs[1],e,hs[0]-hs[2]));}
 // fine: full procedural detail (refining primary rays); otherwise the cached heights are enough
 vec3 calcNormal(vec3 p,float t,int id,int oct,bool fine){
-  if(id==0){float h;if(uBakeOn==1)h=bakedH(p.xz);else h=terrainH(p.xz,lodOct(t));if(abs(p.y-h)<0.003*t+0.15)return terrNormal(p.xz,t,oct,uBakeOn==1&&!fine,h);}
+  if(id==0){float h;if(BAKE_ON)h=bakedH(p.xz);else h=terrainH(p.xz,lodOct(t));if(abs(p.y-h)<0.003*t+0.15)return terrNormal(p.xz,t,oct,BAKE_ON&&!fine,h);}
   return mapNormal(p,t,lodOct(t));
 }
 /* ---------- v17 object shadows ----------
@@ -641,7 +668,7 @@ float calcAO(vec3 p,vec3 n,int id){
     ao*=max(1.-1.25*o*sqrt(o)*(1.-smoothstep(12.,36.,h2)),0.05);}
   if(near!=0){gNoT=true;gMask=near;float d=map(p+n*hc,3).x;gNoT=false;gMask=-1;
     float o=clamp(1.-1.5*d/hc,0.,1.);ao*=1.-0.6*o;}
-  if(uBakeOn==1){
+  if(BAKE_ON){
     if(id==0){
       /* creases: how far the smoothed ground (two coarser cache layers) lies above the point */
       vec4 L;float m;int k=bakePick(p.xz,L,m);int k1=max(k,2),k2=min(max(k1+2,5),7);vec4 A=bakeL(k1),B=bakeL(k2);
@@ -655,10 +682,13 @@ float calcAO(vec3 p,vec3 n,int id){
   }else if(id==0)ao*=0.45;
   return ao;}
 
+#endif
+#endif
 /* ---------- sky, clouds, fog ---------- */
 vec3 ambient(){return mix(uHorizon,uZenith,0.6)*0.9+0.01;}
 float cloudRaw(vec2 xz,int o){vec2 q=xz*0.0011/uCloudSize+vec2(5.3,1.7);return fbm2(q,o)*0.75+0.5;}
 float cloudCov(float raw){float thr=mix(0.95,0.15,uCloudCover);return smoothstep(thr,thr+mix(0.02,0.45,uCloudSoft),raw);}
+#ifndef NOSHADE
 // volumetric cloud density: the same 2D coverage field, given a flat base and a domed top, plus 3D detail
 float cloudDens(vec3 p,int o){
   float hf=(p.y-uCloudHeight)/uCloudThick;if(hf<0.||hf>1.)return 0.;
@@ -667,8 +697,10 @@ float cloudDens(vec3 p,int o){
   float s=r-thr-hf*hf*0.32-(1.-smoothstep(0.,0.12,hf))*0.1;
   return clamp(s/mix(0.03,0.35,uCloudSoft),0.,1.);
 }
+#endif
 float cloudSl(){return 0.016*(0.6+0.8*uCloudDark);}   // extinction per metre at full density
 #define CM_LOD 10.
+#ifndef NOSHADE
 /* v17: how much sunlight reaches p through the clouds, from the baked map: points on one sun ray share one texel, so the
    lookup is exact for any height below the clouds (mountains included). lod > 0 = average over a wider area. Near the
    window's edge the same single fetch slides up the mip chain into the average cloudiness, so the map has no border. */
@@ -769,7 +801,7 @@ vec4 fogParams(vec3 ro,vec3 rd,float t,bool hq){
       vis=mix(1.,v/float(NS)*cv,uShafts);}
 #ifndef LITE
     else if(hq&&uShafts>0.){float s=rnd()*min(t,2500.);vec3 q=ro+rd*s;float v=1.;
-      if(uBakeOn==1){
+      if(BAKE_ON){
         // light shafts only need a yes/no sun test: walk the cached heightfield toward the sun in growing steps
         float u=2.+rnd()*3.;for(int i=ZERO;i<10;i++){vec3 w=q+uSunDir*u;if(w.y>uMaxH)break;if(w.y<bakedH(w.xz)){v=0.;break;}u*=1.8;}
       }else v=softShadow(q,uSunDir,200.,32,4000.);
@@ -790,7 +822,7 @@ struct Mat{vec3 alb;float metal;float rough;vec3 emit;vec3 f0;int kind;};
 // ridges and spurs. Two texture fetches; drives damp/dry ground, scree and where snow lies. 0 without the cache.
 // Also returns the broad slope (y of the smoothed surface's normal, from two more fetches in the finer of the two).
 vec2 terrHollow(vec2 x,float y,float ny){
-  if(uBakeOn!=1)return vec2(0.,ny);
+  if(!BAKE_ON)return vec2(0.,ny);
   vec4 L;float m;int k=bakePick(x,L,m);if(m>=1.)return vec2(0.,ny);
   int k1=max(k,4),k2=min(k1+2,7);vec4 A=uBakeL[k1],B=uBakeL[k2];
   vec2 u=(x-A.xy)/A.z+0.5;float e=1./1024.;float z1=float(k1);
@@ -981,7 +1013,7 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
   float tp=1e9;if(rd.y<-1e-3&&uWaterOn==1&&ro.y>uWaterLevel)tp=(uWaterLevel-ro.y)/rd.y;
   /* ground: steps grow with distance and clearance; amin = smallest clearance angle, tt = where */
   float cov=0.,tt=0.;
-  if(uBakeOn==1&&!(wat&&rd.y>0.62)){   /* water seen from this steep reflects ~3 %: sky only */
+  if(BAKE_ON&&!(wat&&rd.y>0.62)){   /* water seen from this steep reflects ~3 %: sky only */
     float tm=min(min(to,tp),14000.),t=(wat?1.5:0.4)+0.03*length(ro-uCamPos),amin=1e9,pt=0.,pd=1.;bool in0=false;
     for(int i=ZERO;i<RSTEPS;i++){vec3 p=ro+rd*t;if(t>tm||(p.y>uMaxH&&rd.y>=0.))break;
       float d=p.y-bakedH(p.xz),a=d/t;
@@ -1077,7 +1109,7 @@ vec3 surfBasic(vec3 p,vec3 n,vec3 rd,int id,float tcam,bool hq,int shSteps,out M
       sh=terrSun(p,n,id,tcam);
       gNoT=true;
       if(uObjCount==0||sh<0.002||uFx.x==0)st=0;}
-    else if(uBakeOn!=1&&li>=0&&!hq)gNoT=true;   /* no height cache yet: live frames leave the ground out of lamp shadows */
+    else if(!BAKE_ON&&li>=0&&!hq)gNoT=true;   /* no height cache yet: live frames leave the ground out of lamp shadows */
     if(st>0)sh*=softShadow(p+n*(0.0015*tcam+0.25),L,1./w,st,tmax);gNoT=false;gMask=-1;
     if(li<0&&uFx.y==1)sh*=cloudSun(p,L);
     col+=m.alb*rad*dif*sh*(1.-m.metal);
@@ -1212,6 +1244,7 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
   }
   return acc;
 }
+#endif
 #if defined(PICK)
 void main(){
   ZERO=min(uFrame,0);gIgnore=uIgnore;
@@ -1257,11 +1290,12 @@ void main(){ZERO=min(uFrame,0);vec2 f=gl_FragCoord.xy/uRes-0.5;vec2 x=uBakeDst.x
     if(u>9000.||(uMaxH-h0<=A*u&&uMaxH-u*tn<=S))break;}
   fragColor=vec4(S,clamp(atan(A)-el,-M,M),0,0);}
 #elif defined(CLOUDMAP)
-// v17 cloud shadow map. uBakeDst = window centre xz, extent, pass. Pass 0 (rare, amortised): the cloud field's noise on the
+// v17 cloud shadow map. uBakeDst = window centre xz, extent. One small program per pass (CLOUDMAP = 0, 1, 2), since each writes its own texture format. Pass 0 (rare, amortised): the cloud field's noise on the
 // cloud base plane. Pass 1 (cheap, whole map in one frame): the share of sunlight that gets through, reading pass 0
 // (bound as uCMap) at a few heights of the slab along the sun, with Beer's law on the density the clouds are drawn with.
 void main(){ZERO=min(uFrame,0);vec2 uv=gl_FragCoord.xy/uRes;
-  if(uBakeDst.w>1.5){   /* pass 2: the shaft table (uCMap = the finished map, uBakeDst.xy = the camera's point in it) */
+#if CLOUDMAP==2
+  {   /* pass 2: the shaft table (uCMap = the finished map, uBakeDst.xy = the camera's point in it) */
     float an=uv.x*4.,len=(exp2(uv.y*9.)-1.)*60.;if(an>3.)an-=4.;float dp=an>1.?2.-an:an;vec2 d=normalize(vec2((an>1.?-1.:1.)*(1.-abs(dp)),dp))*len*uCMapL.z,c=(uBakeDst.xy-uCMapL.xy)*uCMapL.z+0.5;
     const int N=20;float v=0.,ws=0.;float l0=log2(len*2./(float(N)*uCMapS.w)+1e-4);
     for(int i=ZERO;i<N;i++){float u=(float(i)+0.5)/float(N);vec2 q=d*u*u;vec2 e=abs(c+q-0.5)*2.;   /* points spaced by u^2, weighted by the stretch they stand for */
@@ -1269,8 +1303,10 @@ void main(){ZERO=min(uFrame,0);vec2 uv=gl_FragCoord.xy/uRes;
     v/=ws;
     /* how much sunnier than average that air is (0 with no clouds, so the mean picture keeps its brightness), contrast raised */
     float cd=(v-textureLod(uCMap,vec2(0.5),CM_LOD).r)*uCMapS.z;
-    fragColor=vec4(mix(1.,v,uCMapS.z),cd*(cd<0.?11.:7.)/(1.+4.*abs(cd)),0,0);return;}
-  if(uBakeDst.w<0.5){fragColor=vec4(cloudRaw(uBakeDst.xy+(uv-0.5)*uBakeDst.z,4));return;}
+    fragColor=vec4(mix(1.,v,uCMapS.z),cd*(cd<0.?11.:7.)/(1.+4.*abs(cd)),0,0);}
+#elif CLOUDMAP==0
+  fragColor=vec4(cloudRaw(uBakeDst.xy+(uv-0.5)*uBakeDst.z,4));
+#else
   float px=uBakeDst.z/uRes.x;float sy=max(uSunDir.y,0.08);float T;
   float R=clamp(uDiscSize*1.6*uCloudHeight/sy,px*0.8,400.);   /* sun disc's penumbra at the ground, at least the filter a texel needs */
   if(uCloudVol==1){
@@ -1285,7 +1321,9 @@ void main(){ZERO=min(uFrame,0);vec2 uv=gl_FragCoord.xy/uRes;
   }else{T=0.;
     for(int i=ZERO;i<6;i++){float a=float(i)*2.39996,r=sqrt((float(i)+0.5)/6.)*R;T+=cloudCov(textureLod(uCMap,uv+vec2(cos(a),sin(a))*r/uBakeDst.z,0.).r);}
     T=1.-T/6.*mix(0.72,0.9,uCloudDark);}
-  fragColor=vec4(T);}
+  fragColor=vec4(T);
+#endif
+}
 #elif defined(PREPASS)
 // Cone-marched depth prepass (Aaltonen, Claybook, GDC 2018). One texel = one uPreCell x uPreCell block of
 // render pixels. We march a cone that covers the whole block and stop as soon as it touches anything, so the
@@ -1301,7 +1339,7 @@ void main(){
   for(int i=ZERO;i<140;i++){
     vec3 p=ro+rd*t;
     if(t>30000.||(p.y>uMaxH&&rd.y>0.)){t=30000.;break;}
-    float d=map(p,uBakeOn==1?3:lodOct(t)).x;
+    float d=map(p,BAKE_ON?3:lodOct(t)).x;
     float r=S*t+0.02;
     if(d<=r*1.25+0.05)break;      // v9: stop once close: creeping the last few % cost ~100 steps per texel
     t+=0.65*(d-r)/(1.+S);             // conservative step: the cone's cap sphere stays inside the empty sphere (0.65: terrain safety)
@@ -1440,23 +1478,77 @@ void main(){
           if(abs(X.y-uWl)<0.004*d+0.02)c=mix(c,sp.rgb,0.5);o=vec4(c,d);return;}}}}
   o=vec4(sp.rgb,d);
 }`;
+// finished tiles of a high-resolution render (see startRender)
+const FS_POST=`#version 300 es
+precision highp float;precision highp int;precision highp sampler2D;
+uniform sampler2D uTex;uniform vec2 uOff,uFull,uTileOff;uniform float uExposure,uDenoise;uniform int uMode;out vec4 o;
+vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.,1.);}
+vec3 tmq(vec3 c){return c/(1.+c);}
+vec3 fetch(ivec2 p){return texelFetch(uTex,clamp(p,ivec2(0),textureSize(uTex,0)-1),0).rgb;}
+// smartDeNoise (Michele Morrone, BSD-2-Clause), as in the display pass, on whole-texel taps
+vec3 smartDeNoise(ivec2 p){
+  const float sigma=1.5,threshold=0.09;const int radius=3;
+  float invSigmaQx2=.5/(sigma*sigma),invThresholdSqx2=.5/(threshold*threshold);
+  vec3 cq=tmq(fetch(p));float z=0.;vec3 a=vec3(0);
+  for(int dx=-radius;dx<=radius;dx++){int pt=int(sqrt(float(radius*radius-dx*dx)));
+    for(int dy=-pt;dy<=pt;dy++){vec2 d=vec2(dx,dy);vec3 w=fetch(p+ivec2(dx,dy));vec3 dc=tmq(w)-cq;
+      float f=exp(-dot(d,d)*invSigmaQx2)*exp(-dot(dc,dc)*invThresholdSqx2);z+=f;a+=f*w;}}
+  return a/z;}
+void main(){ivec2 p=ivec2(gl_FragCoord.xy)+ivec2(uOff);vec3 c=fetch(p);
+  if(uDenoise>0.001)c=mix(c,smartDeNoise(p),uDenoise);
+  c*=uExposure;
+  if(uMode==1){o=vec4(max(c,0.),1);return;}   // EXR: linear light, no tone curve, no vignette
+  c=aces(c);c=pow(c,vec3(1./2.2));
+  vec2 q=(gl_FragCoord.xy+uTileOff)/uFull-0.5;c*=1.-0.22*dot(q,q)*1.6;
+  o=vec4(c,1);}`;
 function gpuName(){try{const d=gl.getExtension('WEBGL_debug_renderer_info');return d?gl.getParameter(d.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER)}catch(e){return '?'}}
-function compile(type,src,soft){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){const log=gl.getShaderInfoLog(s);if(soft)throw new Error(log);fail('The renderer failed to compile.','GPU: '+gpuName()+'\n'+log);}return s}
-function program(fs,soft){const p=gl.createProgram();gl.attachShader(p,compile(gl.VERTEX_SHADER,VS,soft));gl.attachShader(p,compile(gl.FRAGMENT_SHADER,fs,soft));gl.linkProgram(p);
-  if(!gl.getProgramParameter(p,gl.LINK_STATUS)){const log=gl.getProgramInfoLog(p)||'(the driver gave no reason)';if(soft)throw new Error(log);fail('The renderer failed to link on this graphics driver.','GPU: '+gpuName()+'\n'+log+'\n\nPlease send this text to whoever built the app.');}
-  return {prog:p,loc:{}}}
-let LITE=false;
-const P_SCENE=(()=>{try{return program('#version 300 es\n#define REFINE\n'+FS_SCENE,true)}catch(e){console.warn('full renderer failed, trying lite',e.message);LITE=true;return program('#version 300 es\n#define REFINE\n#define LITE\n'+FS_SCENE)}})();
-// live (moving) frames: no bounces, no shafts, quality fixed low; identical picture, much smaller program
-const P_LIVE=(()=>{try{return program('#version 300 es\n#define LIVE\n#define LITE\n'+FS_SCENE,true)}catch(e){console.warn('live renderer failed',e.message);return program('#version 300 es\n#define LITE\n'+FS_SCENE)}})();
-const P_PICK=extF?(()=>{try{return program('#version 300 es\n#define PICK\n#define LITE\n'+FS_SCENE,true)}catch(e){return null}})():null;
-const P_PRE=extF?(()=>{try{return program('#version 300 es\n#define PREPASS\n#define LITE\n'+FS_SCENE,true)}catch(e){console.warn('cone prepass unavailable',e.message);return null}})():null;
-const P_BAKE=extF?(()=>{try{return program('#version 300 es\n#define BAKE\n#define LITE\n'+FS_SCENE,true)}catch(e){console.warn('terrain cache unavailable',e.message);return null}})():null;
-const P_SHAD=P_BAKE?(()=>{try{return program('#version 300 es\n#define SHADOW\n#define LITE\n'+FS_SCENE,true)}catch(e){console.warn('shadow map unavailable',e.message);return null}})():null;
-const P_CMAP=extF?(()=>{try{return program('#version 300 es\n#define CLOUDMAP\n#define LITE\n'+FS_SCENE,true)}catch(e){console.warn('cloud shadow map unavailable',e.message);return null}})():null;
-const P_DISP=program(FS_DISPLAY);
-const P_RCAS=(()=>{try{return program(FS_RCAS,true)}catch(e){console.warn('sharpening unavailable',e.message);return null}})();
-const P_REPRO=extF?(()=>{try{return program(FS_REPRO,true)}catch(e){console.warn('reprojection unavailable',e.message);return null}})():null;
+/* ---------------- programs (v17: built in the background) ----------------
+   Nothing waits for a compiler at start-up. All programs are handed to the driver at once, in the order they are needed; with
+   KHR_parallel_shader_compile it builds them side by side while the page stays free, and each frame only asks which are
+   done. The app starts as soon as the height cache, the moving-frame renderer and the display pass are there; the rest joins in as it arrives.
+   A program's first draw makes the driver build its pipeline (up to seconds on a first visit, on the GPU's own thread), so
+   can() lets at most one program have its first draw per frame, and pictures get through in between.
+   st: 0 not asked for yet, 1 building, 2 usable, -1 not available. srcs = versions to try in turn. */
+const extPar=gl.getExtension('KHR_parallel_shader_compile');
+let LITE=false,frameK=0,firstK=-9,vsh=null;
+function prog(what,srcs,o={}){return {what,srcs,i:0,prog:null,fs:null,loc:{},st:o.off?-1:0,used:!!o.small,...o}}
+function build(P){if(P.st!==0)return;
+  if(!vsh){vsh=gl.createShader(gl.VERTEX_SHADER);gl.shaderSource(vsh,VS);gl.compileShader(vsh)}
+  P.fs=gl.createShader(gl.FRAGMENT_SHADER);gl.shaderSource(P.fs,P.srcs[P.i]);gl.compileShader(P.fs);
+  P.prog=gl.createProgram();gl.attachShader(P.prog,vsh);gl.attachShader(P.prog,P.fs);gl.linkProgram(P.prog);P.st=1}
+// takes the driver's verdict (waits for it if the program is still building), then tries the next version or gives up
+function settle(P){
+  if(gl.getProgramParameter(P.prog,gl.LINK_STATUS)){gl.deleteShader(P.fs);P.st=2;if(P.onUse)P.onUse(P.i);return}
+  const cp=!gl.getShaderParameter(P.fs,gl.COMPILE_STATUS)||!gl.getShaderParameter(vsh,gl.COMPILE_STATUS),log=(cp&&(gl.getShaderInfoLog(P.fs)||gl.getShaderInfoLog(vsh)))||gl.getProgramInfoLog(P.prog)||'(the driver gave no reason)';
+  gl.deleteShader(P.fs);gl.deleteProgram(P.prog);
+  if(++P.i<P.srcs.length){console.warn(P.what+' failed, trying a simpler version',log);P.st=0;build(P);return}
+  P.st=-1;if(P.vital)fail(cp?'The renderer failed to compile.':'The renderer failed to link on this graphics driver.','GPU: '+gpuName()+'\n'+log+'\n\nPlease send this text to whoever built the app.');
+  console.warn(P.what+' unavailable',log)}
+const ok=P=>P.st===2,off=P=>P.st<0;
+function need(P){if(P.st===0)build(P);while(P.st===1)settle(P);return P.st===2}   // now, whatever it takes
+function can(P){if(P.st!==2)return false;if(!P.used){if(firstK===frameK)return false;firstK=frameK;P.used=true}return true}   // usable in this frame?
+function pollPrograms(){for(const P of P_ALL)if(P.st===1){if(extPar&&!gl.getProgramParameter(P.prog,extPar.COMPLETION_STATUS_KHR))continue;settle(P);if(!extPar)break}}
+const sceneSrc=d=>'#version 300 es\n'+d.split(' ').map(k=>'#define '+k.replace('=',' ')+'\n').join('')+FS_SCENE,noF={off:!extF};
+// Refining samples and live (moving) frames are separate programs with the quality fixed at compile time. Each comes twice: ...B for
+// when the height cache is valid (nearly always; half the code) and a general one that can also march the fractal directly
+// (while a terrain slider moves, preset thumbnails, no float targets), built later when the machine is idle.
+const isLite=i=>{if(i===1&&!LITE){LITE=true;toast('Running the lighter renderer on this graphics card (no reflections or light shafts)')}};
+const P_BAKE=prog('terrain cache',[sceneSrc('BAKE LITE')],noF),
+  P_LIVEB=prog('live renderer',[sceneSrc('LIVE LITE BAKED')],noF),
+  P_LIVE=prog('live renderer',[sceneSrc('LIVE LITE'),sceneSrc('LITE')],{vital:true}),
+  P_DISP=prog('display',[FS_DISPLAY],{vital:true,small:true}),
+  P_PREB=prog('cone prepass',[sceneSrc('PREPASS LITE BAKED')],noF),P_PRE=prog('cone prepass',[sceneSrc('PREPASS LITE')],noF),
+  P_SHAD=prog('shadow map',[sceneSrc('SHADOW LITE')],noF),
+  P_SCENEB=prog('full renderer',[sceneSrc('REFINE BAKED'),sceneSrc('REFINE LITE BAKED')],{...noF,onUse:isLite}),
+  P_SCENE=prog('full renderer',[sceneSrc('REFINE'),sceneSrc('REFINE LITE')],{vital:true,onUse:isLite}),
+  P_CMAP=[0,1,2].map(i=>prog('cloud shadow map',[sceneSrc('CLOUDMAP='+i+' LITE')],noF)),
+  P_REPRO=prog('reprojection',[FS_REPRO],{...noF,small:true}),P_RCAS=prog('sharpening',[FS_RCAS],{small:true}),
+  P_PICK=prog('GPU picking',[sceneSrc('PICK LITE')],noF),P_POST=prog('tiled render',[FS_POST],{...noF,small:true});
+const P_MAIN=[P_BAKE,extF?P_LIVEB:P_LIVE,P_DISP,P_SHAD,P_PREB,extF?P_SCENEB:P_SCENE,...P_CMAP,P_REPRO,P_RCAS,P_PICK,P_POST],P_LATE=[P_LIVE,P_PRE,P_SCENE],P_ALL=[...new Set([...P_MAIN,...P_LATE])];
+P_MAIN.forEach(build);
+const boot={pic:false,main:()=>P_MAIN.every(P=>P.st===2||P.st<0),frac:()=>P_MAIN.filter(P=>P.st===2||P.st<0).length/P_MAIN.length};   // pic: a picture is on screen
+const bakeWanted=()=>!off(P_BAKE)&&S.render.bake!==false,bakeOn=o=>!!(bakeOK&&!(o&&o.noBake)&&S.render.bake!==false);
+const pickProg=(B,G,baked)=>baked&&!off(B)?B:G,sceneProg=(q,baked)=>q?pickProg(P_SCENEB,P_SCENE,baked):pickProg(P_LIVEB,P_LIVE,baked);
 const vao=gl.createVertexArray();gl.bindVertexArray(vao);
 function U(p,n){let l=p.loc[n];if(l===undefined)l=p.loc[n]=gl.getUniformLocation(p.prog,n);return l}
 
@@ -1465,6 +1557,7 @@ function U(p,n){let l=p.loc[n];if(l===undefined)l=p.loc[n]=gl.getUniformLocation
 const ACC_FMT=extF?(extFL?[gl.RGBA32F,gl.RGBA,gl.FLOAT]:[gl.RGBA16F,gl.RGBA,gl.HALF_FLOAT]):[gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE];
 // very large viewports (over 5 MP, e.g. Best quality on a 4K screen) stay on half floats to save GPU memory
 const ACC_HALF=extF?[gl.RGBA16F,gl.RGBA,gl.HALF_FLOAT]:ACC_FMT;
+const F32N=[gl.RGBA32F,gl.RGBA,gl.FLOAT];
 function makeTarget(w,h,fmt=ACC_FMT,filt=gl.LINEAR){const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texImage2D(gl.TEXTURE_2D,0,fmt[0],w,h,0,fmt[1],fmt[2],null);
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,filt);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,filt);
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
@@ -1480,7 +1573,7 @@ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameter
 
 /* terrain cache: 8 nested layers of BN^2 heights around the camera (see bakedH in the shader) */
 const BN=1024,BL=8,BE0=600;let bakeTex=null,bakeFb=null;const bakeL=new Float32Array(BL*4);
-if(P_BAKE){bakeTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D_ARRAY,bakeTex);gl.texStorage3D(gl.TEXTURE_2D_ARRAY,1,extFL?gl.R32F:gl.R16F,BN,BN,BL);   // heights only (half the memory of v13-15)
+if(extF){bakeTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D_ARRAY,bakeTex);gl.texStorage3D(gl.TEXTURE_2D_ARRAY,1,extFL?gl.R32F:gl.R16F,BN,BN,BL);   // heights only (half the memory of v13-15)
   gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);bakeFb=gl.createFramebuffer()}
 const dummyArr=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D_ARRAY,dummyArr);gl.texImage3D(gl.TEXTURE_2D_ARRAY,0,gl.RGBA8,1,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4));
@@ -1492,7 +1585,7 @@ const SN=512;let shadTex=null,shadFb=null,shadOK=false,shadNext=0,shadGen=0,shad
 const SU=[[0,0,2],[0,1,2],[1,0,2],[1,1,2],[2,0,2],[2,1,2],[3,0,2],[3,1,2],[4,0,1],[5,0,1],[6,0,1],[7,0,1]];
 // per layer: newest slot, the tick it was finished, how many ticks to slide over to it, what it was baked for
 const shadL=Array.from({length:BL},()=>({slot:0,t:-1e9,n:6,key:'',next:null,sun:[null,null]})),shadEl=[];   // shadEl: recent sun elevations
-if(P_SHAD){shadTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D_ARRAY,shadTex);gl.texStorage3D(gl.TEXTURE_2D_ARRAY,1,extFL?gl.RG32F:gl.RG16F,SN,SN,BL*2);
+if(extF){shadTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D_ARRAY,shadTex);gl.texStorage3D(gl.TEXTURE_2D_ARRAY,1,extFL?gl.RG32F:gl.RG16F,SN,SN,BL*2);
   gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);shadFb=gl.createFramebuffer()}
 
@@ -1501,7 +1594,7 @@ if(P_SHAD){shadTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D_ARRAY,shadTex
    window is filled over a few frames while the old one stays in use). */
 const CN=1024,CE=40000,CM_PARTS=4;let cmTex=null,cmFb=null,cmRay=null,cmRaw=[null,null];
 const cm={ok:false,key:'',raw:null,job:null,cur:0,L:[0,0,1],rayKey:''};   // raw = window in noise units {x,z,e}; job = the next one being filled
-if(P_CMAP){cmTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,cmTex);gl.texStorage2D(gl.TEXTURE_2D,11,gl.R8,CN,CN);
+if(extF){cmTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,cmTex);gl.texStorage2D(gl.TEXTURE_2D,11,gl.R8,CN,CN);
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
   cmFb=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,cmFb);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,cmTex,0);
@@ -1732,11 +1825,11 @@ const CONV=.5/255;   // v12 adaptive sampling: a pixel stops once its remaining 
 /* ---------------- cone prepass (low-res depth that full-res rays start from) ---------------- */
 const PC=4;let preT=null;
 function prePass(rw,rh,cell=PC){
-  if(!P_PRE||!S.render.prepass)return false;
+  const P=pickProg(P_PREB,P_PRE,bakeOn());if(!S.render.prepass||!can(P))return false;
   const pw=Math.ceil(rw/cell),ph=Math.ceil(rh/cell);
   if(!preT||preT.w!==pw||preT.h!==ph){freeTarget(preT);preT=makeTarget(pw,ph,[gl.R32F,gl.RED,gl.FLOAT],gl.NEAREST)}
-  gl.bindFramebuffer(gl.FRAMEBUFFER,preT.f);gl.viewport(0,0,pw,ph);gl.useProgram(P_PRE.prog);
-  setUniforms(P_PRE,{res:[rw,rh],quality:0,frame:frameNo++,preCell:cell});
+  gl.bindFramebuffer(gl.FRAMEBUFFER,preT.f);gl.viewport(0,0,pw,ph);gl.useProgram(P.prog);
+  setUniforms(P,{res:[rw,rh],quality:0,frame:frameNo++,preCell:cell});
   gl.drawArrays(gl.TRIANGLES,0,3);return true;
 }
 
@@ -1780,17 +1873,18 @@ function shadowLevel(k,slot,sun=shadL[k].sun[slot],band=0,bands=1){shadL[k].sun[
   gl.uniform4f(U(P_SHAD,'uBakeDst'),bakeL[k*4],bakeL[k*4+1],bakeL[k*4+2],k);
   if(bands>1){gl.enable(gl.SCISSOR_TEST);gl.scissor(0,SN/bands*band,SN,SN/bands)}gl.drawArrays(gl.TRIANGLES,0,3);if(bands>1)gl.disable(gl.SCISSOR_TEST)}
 const shadowBase=()=>bakeGen+'|'+shadGen+'|'+shadowSun().slice(0,5).map(v=>v.toFixed(5)).join(','),shadowKey=()=>shadowBase()+'|'+shadFine;
-function shadowReady(){if(!P_SHAD||S.render.bake===false||S.render.shadowMap===false)return true;if(!shadOK||!shadFine)return false;const key=shadowKey();return shadL.every((l,k)=>l.key===key&&shadowW(k)>=1)}
+function shadowReady(){if(off(P_SHAD)||S.render.bake===false||S.render.shadowMap===false)return true;if(!shadOK||!shadFine)return false;const key=shadowKey();return shadL.every((l,k)=>l.key===key&&shadowW(k)>=1)}
 function updateShadow(now){
-  if(!P_SHAD){if(bakeOK||!P_BAKE)booting=false;return}
+  if(off(P_SHAD)){if(bakeOK||off(P_BAKE))booting=false;return}
   if(!bakeOK||S.render.bake===false||S.render.shadowMap===false){if(shadOK){shadOK=false;markDirty()}for(const l of shadL){l.key='';l.next=null}shadNext=0;shadPhase=-1;if(bakeOK||S.render.bake===false)booting=false;return}
+  if(!shadOK&&((booting&&!boot.pic)||!can(P_SHAD)))return;   // on a first visit the picture comes first; until the map is there live frames march their shadows
   // quick bakes while things move, one round of fine ones once they rest (6 frames unchanged)
   const base=shadowBase();if(!shadOK)shadStill=9;else if(base!==shadBase)shadStill=0;else shadStill++;
   shadBase=base;shadFine=shadStill>=6?1:0;
   const sun=shadowSun(),key=shadowKey();
   if(!shadOK){   // first fill, one slot. While the app boots nothing else needs the GPU, so more layers go per frame
     for(let n=booting?(gpuT.iv<24?4:2):2;n>0&&!shadOK;n--){const l=shadL[shadNext];l.t=-1e9;l.key=key;shadowLevel(shadNext,l.slot,sun);
-      if(++shadNext>=BL){shadNext=0;shadOK=true;booting=false;shadEl.length=0;accN=0;strip=0}}
+      if(++shadNext>=BL){shadNext=0;shadOK=true;booting=false;shadEl.length=0;markDirty()}}
   }else{
     if(shadPhase<0&&!shadowReady()){shadPhase=0;shadPer=gpuT.shad?(gpuT.shad<1.2?4:gpuT.shad<3.2?2:1):gpuT.iv>40?1:2}   // units per frame: fixed for the whole move, so a round keeps its length
     if(shadPhase>=0){
@@ -1807,7 +1901,8 @@ function updateShadow(now){
   for(let k=0;k<BL;k++){const f=shadowW(k);bakeL[k*4+3]=shadL[k].slot?f:1-f}}
 const snapC=(k,v)=>{const g=BE0*2**k/16;return Math.round(v/g)*g};
 function updateBake(now){
-  if(!P_BAKE){booting=false;return}
+  if(off(P_BAKE)){booting=false;return}
+  if(!can(P_BAKE))return;
   const key=baseKey()+'|'+hmGen;
   if(key!==bakeKey){terrainChangeT=bakeKey?now:-1e9;bakeKey=key;   // (no 200 ms wait for the very first bake)
     bakeNext=0;if(bakeOK){bakeOK=false;markDirty()}}
@@ -1825,8 +1920,13 @@ function cloudSlant(){const d=derived().dir,y=Math.max(d[1],.08);return [d[0]/y,
 const CQ=.0011,CQ0=[5.3,1.7];   // cloudRaw's scale and offset (keep in step with the shader)
 // The noise window is kept in the noise's own units, so every slider except a large Size change reuses it: cover, softness,
 // thickness, darkness and the sun only redo pass 1, in the same frame, and shadows follow a drag without lag or flicker.
+function warmUp(P,fb){gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.viewport(0,0,1,1);gl.enable(gl.SCISSOR_TEST);gl.scissor(0,0,1,1);gl.useProgram(P.prog);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,dummyTex);setUniforms(P,{res:[1,1],noBake:true,noShad:true});gl.drawArrays(gl.TRIANGLES,0,3);gl.disable(gl.SCISSOR_TEST);gl.bindFramebuffer(gl.FRAMEBUFFER,null)}
 function updateCloudMap(){
-  if(!P_CMAP)return;
+  if(P_CMAP.some(off)){cm.ok=false;return}
+  if(!P_CMAP[2].used||!P_CMAP[1].used){   /* the first draw of each pass gets a frame of its own (one pixel) */
+    if(booting||!P_CMAP.every(ok))return;const i=P_CMAP[2].used?1:2;if(can(P_CMAP[i]))warmUp(P_CMAP[i],i===2?cmRay.f:cmFb);return}
+  if(!can(P_CMAP[0]))return;
   if(S.render.cloudShadows===false||S.sky.cloudCover<=.01||derived().dir[1]<=0){cm.ok=false;return}
   const K=S.sky,k=CQ/K.cloudSize,cs=cloudSlant(),cam=rj?rj.cam:S.cam;
   const want=[cam.pos[0]+cs[0]*K.cloudHeight,cam.pos[2]+cs[1]*K.cloudHeight];   // where the camera's own sun ray meets the clouds
@@ -1835,8 +1935,8 @@ function updateCloudMap(){
   if(!cm.job&&bad(cm.raw)){const e=CE*k,g=e/CN*8;cm.job={x:Math.round((want[0]*k+CQ0[0])/g)*g,z:Math.round((want[1]*k+CQ0[1])/g)*g,e,n:0}}   // snapped to whole texels: a new window repeats the old values
   let fresh=false;
   if(cm.job){const J=cm.job,T=cmRaw[1-cm.cur],w=win(J);let n=cm.raw?1:CM_PARTS;
-    gl.bindFramebuffer(gl.FRAMEBUFFER,T.f);gl.viewport(0,0,CN,CN);gl.useProgram(P_CMAP.prog);setUniforms(P_CMAP,{res:[CN,CN],noBake:true,frame:frameNo++});
-    gl.uniform4f(U(P_CMAP,'uBakeDst'),w[0],w[1],w[2],0);gl.enable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,T.f);gl.viewport(0,0,CN,CN);gl.useProgram(P_CMAP[0].prog);setUniforms(P_CMAP[0],{res:[CN,CN],noBake:true,frame:frameNo++});
+    gl.uniform4f(U(P_CMAP[0],'uBakeDst'),w[0],w[1],w[2],0);gl.enable(gl.SCISSOR_TEST);
     for(;n>0;n--){gl.scissor(0,J.n*CN/CM_PARTS,CN,CN/CM_PARTS);gl.drawArrays(gl.TRIANGLES,0,3);J.n++}
     gl.disable(gl.SCISSOR_TEST);
     if(J.n>=CM_PARTS){cm.raw=J;cm.job=null;cm.cur=1-cm.cur;fresh=true}}
@@ -1844,15 +1944,15 @@ function updateCloudMap(){
   const key=[K.cloudCover,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudSize,K.cloudHeight,d.size,Math.max(d.dir[1],.08).toFixed(5),K.cloudVol?K.cloudThick+'|'+d.dir[0].toFixed(5)+'|'+d.dir[2].toFixed(5):''].join('|');
   let redo=fresh||!cm.ok||key!==cm.key;
   if(redo){cm.key=key;const w=cm.L=win(cm.raw);
-    gl.bindFramebuffer(gl.FRAMEBUFFER,cmFb);gl.viewport(0,0,CN,CN);gl.useProgram(P_CMAP.prog);setUniforms(P_CMAP,{res:[CN,CN],noBake:true,cmRaw:cmRaw[cm.cur],frame:frameNo++});
-    gl.uniform4f(U(P_CMAP,'uBakeDst'),w[0],w[1],w[2],1);gl.drawArrays(gl.TRIANGLES,0,3);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,cmFb);gl.viewport(0,0,CN,CN);gl.useProgram(P_CMAP[1].prog);setUniforms(P_CMAP[1],{res:[CN,CN],noBake:true,cmRaw:cmRaw[cm.cur],frame:frameNo++});
+    gl.uniform4f(U(P_CMAP[1],'uBakeDst'),w[0],w[1],w[2],1);gl.drawArrays(gl.TRIANGLES,0,3);
     gl.activeTexture(gl.TEXTURE5);gl.bindTexture(gl.TEXTURE_2D,cmTex);gl.generateMipmap(gl.TEXTURE_2D);gl.activeTexture(gl.TEXTURE0);
     cm.ok=true;markDirty()}
   // the shaft table follows the camera (its point on the cloud base, seen along the sun)
   const o=[cam.pos[0]+cs[0]*(K.cloudHeight-cam.pos[1]),cam.pos[2]+cs[1]*(K.cloudHeight-cam.pos[1])],rk=o.map(v=>v.toFixed(2)).join('|');
   if(K.shafts>0&&(redo||rk!==cm.rayKey)){cm.rayKey=rk;
-    gl.bindFramebuffer(gl.FRAMEBUFFER,cmRay.f);gl.viewport(0,0,cmRay.w,cmRay.h);gl.useProgram(P_CMAP.prog);setUniforms(P_CMAP,{res:[cmRay.w,cmRay.h],cmBake:true,frame:frameNo++});
-    gl.uniform4f(U(P_CMAP,'uBakeDst'),o[0],o[1],0,2);gl.drawArrays(gl.TRIANGLES,0,3)}
+    gl.bindFramebuffer(gl.FRAMEBUFFER,cmRay.f);gl.viewport(0,0,cmRay.w,cmRay.h);gl.useProgram(P_CMAP[2].prog);setUniforms(P_CMAP[2],{res:[cmRay.w,cmRay.h],cmBake:true,frame:frameNo++});
+    gl.uniform4f(U(P_CMAP[2],'uBakeDst'),o[0],o[1],0,2);gl.drawArrays(gl.TRIANGLES,0,3)}
 }
 
 /* ---------------- GPU hydraulic + thermal erosion (Phase 3) ---------------- */
@@ -1917,13 +2017,12 @@ void main(){ivec2 p=P();vec4 a=texelFetch(uA,p,0);vec4 b0=texelFetch(uB0,p,0);
   float dv=0.;for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){ivec2 q=clamp(p+ivec2(i,j),ivec2(0),ivec2(uN-1));vec4 aq=texelFetch(uA,q,0);
     dv+=(aq.x+aq.z-texelFetch(uB0,q,0).x)*float((2-abs(i))*(2-abs(j)));}
   o=vec4(b0.y+dv/16.*uCell*e);}`};
-const GE=(()=>{
-  if(!extF||!P_BAKE)return null;
-  try{
-    const P={};for(const k in GE_SRC)P[k]=program(GE_FS_HEAD+'\n'+GE_SRC[k],true);
-    const F32=[gl.RGBA32F,gl.RGBA,gl.FLOAT];const mk=()=>makeTarget(HM,HM,F32,gl.NEAREST);
-    return {P,A:[mk(),mk()],F:[mk(),mk()],V:mk(),B0:mk(),OUT:mk(),fb2:gl.createFramebuffer(),hmFb:gl.createFramebuffer()};
-  }catch(e){console.warn('GPU erosion unavailable',e.message);return null}})();
+const GE=extF?{P:{}}:null;
+if(GE)for(const k in GE_SRC)P_ALL.push(GE.P[k]=prog('GPU erosion',[GE_FS_HEAD+'\n'+GE_SRC[k]]));
+// v17: the programs are asked for when the Terrain lab opens, and the 28 MB of simulation targets only exist while it runs
+function geReady(){if(!GE||!need(P_BAKE)||!Object.values(GE.P).every(need))return false;
+  if(!GE.A){const mk=()=>makeTarget(HM,HM,F32N,gl.NEAREST);Object.assign(GE,{A:[mk(),mk()],F:[mk(),mk()],V:mk(),B0:mk(),OUT:mk(),fb2:gl.createFramebuffer(),hmFb:gl.createFramebuffer()})}return true}
+function geFree(){if(!GE.A)return;for(const T of [...GE.A,...GE.F,GE.V,GE.B0,GE.OUT])freeTarget(T);gl.deleteFramebuffer(GE.fb2);gl.deleteFramebuffer(GE.hmFb);GE.A=null}
 // presets for the panel: amount = number of steps
 const ERODE_AMT=[['light','Light',500],['medium','Medium',1400],['heavy','Heavy',3200]];
 let ero=null;   // running simulation: {step,total,it,lastCompose}
@@ -1945,11 +2044,11 @@ function bakeTotal(T){gl.bindFramebuffer(gl.FRAMEBUFFER,T.f);gl.viewport(0,0,HM,
 function readTarget(T){const a=new Float32Array(HM*HM*4);gl.bindFramebuffer(gl.FRAMEBUFFER,T.f);gl.readPixels(0,0,HM,HM,gl.RGBA,gl.FLOAT,a);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
   const r=new Float32Array(HM*HM);for(let k=0;k<r.length;k++)r[k]=a[k*4];return r}
 function startErosion(){
-  if(!GE){runFilter('erode');return}
+  if(!geReady()){runFilter('erode');return}
   if(ero){finishErosion();return}
   const amt=ERODE_AMT.find(a=>a[0]===S.erode.amount)||ERODE_AMT[1];
   pendingHmap=hmap.slice();
-  bakeTotal(GE.OUT);
+  need(P_LIVE);bakeTotal(GE.OUT);
   const p=GE.P.init;gl.useProgram(p.prog);geUniforms(p);geBind(p,0,'uB0',GE.OUT);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,hmTex);gl.uniform1i(U(p,'uH'),1);
   geDraw(p,GE.A[0],GE.B0);
   for(const T of GE.F){gl.bindFramebuffer(gl.FRAMEBUFFER,T.f);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT)}
@@ -1976,7 +2075,7 @@ function updateErosion(now,dt){
   if(ero.step>=ero.total){finishErosion();return}
   if(now-ero.lastCompose>160){ero.lastCompose=now;erodeCompose(null);hmGen++;markDirty();refreshErodeBtn()}
 }
-function finishErosion(){if(!ero)return;erodeCompose(GE.OUT);const r=readTarget(GE.OUT);hmap.set(r);
+function finishErosion(){if(!ero)return;erodeCompose(GE.OUT);const r=readTarget(GE.OUT);hmap.set(r);geFree();
   const secs=((performance.now()-ero.t0)/1000).toFixed(1),done=ero.step>=ero.total;ero=null;
   uploadHmap();tedBase=null;changed();commit();refreshErodeBtn();toast((done?'Erosion done':'Erosion stopped')+` (${secs} s) — Undo if you don't like it`)}
 let erodeBtn=null;
@@ -1993,7 +2092,7 @@ function resize(){const q=QUAL[S.render.quality];const d=Math.min(window.deviceP
   if(w===W&&h===H)return;W=w;H=h;liveHist=null;cv.width=W;cv.height=H;freeTarget(acc[0]);freeTarget(acc[1]);const af=W*H>5e6?ACC_HALF:ACC_FMT;acc=[makeTarget(W,H,af),makeTarget(W,H,af)];markDirty()}
 addEventListener('resize',resize);
 function scenePass(T,prevT,rw,rh,quality,blend,extra={}){
-  const P=quality?P_SCENE:P_LIVE;
+  const P=sceneProg(quality,bakeOn(extra));if(!need(P))return;P.used=true;
   gl.bindFramebuffer(gl.FRAMEBUFFER,T.f);gl.viewport(0,0,rw,rh);gl.useProgram(P.prog);
   gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,prevT.t);gl.uniform1i(U(P,'uPrev'),0);
   setUniforms(P,{res:[rw,rh],quality,blend,frame:frameNo++,...extra});
@@ -2004,7 +2103,7 @@ function scenePass(T,prevT,rw,rh,quality,blend,extra={}){
 const RCAS_SHARP=2**-0.35;   // FSR's sharpness in stops (0 = strongest); 0.35 is crisp in motion without crunch
 let sharpT=null;
 function displayPass(T,fb,w,h,sx,sy,raw){
-  const sharp=!!P_RCAS&&!raw&&fb===null&&sx<0.98&&S.render.sharpen!==false;
+  const sharp=ok(P_RCAS)&&!raw&&fb===null&&sx<0.98&&S.render.sharpen!==false;
   if(sharp&&(!sharpT||sharpT.w!==w||sharpT.h!==h)){freeTarget(sharpT);sharpT=makeTarget(w,h,extF?[gl.RGBA16F,gl.RGBA,gl.HALF_FLOAT]:[gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE],gl.NEAREST)}
   gl.bindFramebuffer(gl.FRAMEBUFFER,sharp?sharpT.f:fb);gl.viewport(0,0,w,h);gl.useProgram(P_DISP.prog);
   gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,T.t);gl.uniform1i(U(P_DISP,'uTex'),0);
@@ -2054,18 +2153,30 @@ function gpuPoll(){if(!extT)return;const disj=gl.getParameter(extT.GPU_DISJOINT_
     else{const c=ms/I.strips*I.stripN/(I.rs*I.rs);gpuT.ref=gpuT.ref?lerp(gpuT.ref,c,.35):c}}}
 let spf=1,spfCeil=16,liveCeil=1,liveR=false;   // refining samples per frame (when one strip is the whole picture); fallback ceilings
 function refStrips(){const c=gpuT.ok&&gpuT.ref?gpuT.ref*refineScale*refineScale:estFullMs*refineScale*refineScale;return clamp(Math.ceil(c/STRIP_BUDGET),1,32)}
+function refineOK(){const P=sceneProg(1,bakeOn());if(P.st===0)build(P);return can(P)}
+const thumbReady=()=>{if(P_SCENE.st===0)build(P_SCENE);return can(P_SCENE)};
+// once the picture is finished and nothing is being touched: build what may be needed later, one program at a time, and give
+// each a one-pixel first draw, so opening the Terrain lab or dragging one of its sliders doesn't stall on it
+let warmT=null;
+function idleBuild(now){if(now-lastChange<1500||!boot.main()||P_ALL.some(P=>P.st===1)||frameK-firstK<20)return;
+  for(const P of P_LATE){if(P.st===0){build(P);return}if(ok(P)&&!P.used&&can(P)){if(!warmT)warmT=[makeTarget(1,1),extF?makeTarget(1,1,[gl.R32F,gl.RED,gl.FLOAT],gl.NEAREST):null];warmUp(P,warmT[P===P_PRE?1:0].f);return}}}
 function frame(now){
   requestAnimationFrame(frame);
-  pollPick();gpuPoll();
+  frameK++;pollPrograms();pollPick();gpuPoll();
   const dt=Math.min(.1,(now-lastT)/1000);lastT=now;
   if(rj){updateBake(now);updateShadow(now);updateCloudMap();updateRender(now,dt);updateRing(false);return}   // v11: a high-res render owns the GPU until it is done
   updateFly(dt);updateCamAnim(now);updateBrush(dt);updateErosion(now,dt);updateBake(now);updateShadow(now);updateCloudMap();
   const moving=interacting||now-lastChange<150||flying();
+  if(ok(P_PICK)&&!P_PICK.used&&!booting&&boot.main()&&sceneProg(1,bakeOn()).used&&can(P_PICK))warmUp(P_PICK,pickT.f);
   const hide=exportPending;
-  const ms=dt*1000;gpuT.iv=lerp(gpuT.iv,ms,.2);
-  if(moving){
+  /* v17: the frames around a program's first draw are long for that reason alone; they must not steer resolution and pacing */
+  const ms=frameK-firstK<5?Math.min(20,dt*1000):dt*1000;gpuT.iv=lerp(gpuT.iv,ms,.2);
+  /* v17: while the height cache is being made (first start, or a new world) refining would march the raw fractal: far slower, and thrown
+     away right after. Hold the picture there is; moving frames only fall back to the general renderer once it has been built. */
+  const wait=bakeWanted()&&!bakeOK,LP=sceneProg(0,bakeOn()),live=moving||!boot.pic;if(LP.st===0&&(!booting||!wait))build(LP);
+  if(live){if(ok(P_DISP)&&!(wait&&booting)&&can(LP)){
     // live: keep frames short by changing the resolution
-    const sMin=P_REPRO&&S.render.repro!==false?.1:.15;   // v13: with motion reuse a lower floor still looks sharp (the history fills in)
+    const sMin=ok(P_REPRO)&&S.render.repro!==false?.1:.15;   // v13: with motion reuse a lower floor still looks sharp (the history fills in)
     // v16: the resolution holds still unless the cost clearly calls for a change (a resolution that changes every frame
     // makes the picture swim and shimmer): drop at once when over budget, climb in small steps only with clear headroom
     if(gpuT.ok&&gpuT.live){const tg=clamp(Math.sqrt(LIVE_BUDGET/gpuT.live),sMin,1);
@@ -2081,7 +2192,7 @@ function frame(now){
     // v13: below ~60% resolution, draw a quarter of the pixels at twice the resolution and reproject the rest from the
     // previous live frame (same GPU cost, about twice as sharp while the view moves smoothly). v16: with hysteresis,
     // so a resolution near the threshold doesn't flip between the two looks.
-    const useR=liveR=!!P_REPRO&&S.render.repro!==false&&scale<(liveR?.66:.56);let rw,rh,fr;
+    const useR=liveR=ok(P_REPRO)&&S.render.repro!==false&&scale<(liveR?.66:.56);let rw,rh,fr;
     gpuBegin();
     if(useR){rw=Math.max(4,Math.round(W*Math.min(1,scale*2)));rh=Math.max(4,Math.round(H*Math.min(1,scale*2)));const aw=Math.ceil(rw/2),ah=Math.ceil(rh/2);
       if(!liveA||liveA.w<aw||liveA.h<ah){freeTarget(liveA);liveA=makeTarget(Math.ceil(W/2)+1,Math.ceil(H/2)+1,ACC_FMT,gl.NEAREST)}
@@ -2095,8 +2206,8 @@ function frame(now){
     liveHist={cam:JSON.parse(JSON.stringify(S.cam)),w:rw,h:rh};
     dispScale=[rw/W,rh/H];accN=0;strip=0;preValid=false;refineScale=Math.min(1,Math.max(scale*1.3,rw/W));   /* v16: never refine below the resolution the moving frame just showed (no blurry first still) */if(prevMoving)estFullMs=Math.max(8,ms*2.5/(fr*fr));
     dispDenoise=0;displayPass(acc[cur],null,W,H,dispScale[0],dispScale[1]);cur=1-cur;
-    gpuEnd({kind:'live',scale:fr});
-  }else if(accN<refineTarget()&&!(booting&&accN>=1)){   // v16: while booting, one sample to look at; the cache and shadow map get the GPU
+    gpuEnd({kind:'live',scale:fr});boot.pic=true}
+  }else if(accN<refineTarget()){if(!wait&&!booting&&refineOK()){
     liveHist=null;   // the accumulation targets now hold refining samples, not a live frame
     // refine in place. A slow GPU renders a few horizontal strips per frame, so the interface never freezes;
     // v9: a fast one renders several whole samples per frame instead of idling.
@@ -2118,7 +2229,7 @@ function frame(now){
       gl.disable(gl.SCISSOR_TEST);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER,acc[cur].f);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,acc[1-cur].f);
       gl.blitFramebuffer(0,y0,rw,y1,0,y0,rw,y1,gl.COLOR_BUFFER_BIT,gl.NEAREST);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
-      info.strips++;dispScale=[rw/W,rh/H];if(accN===0&&booting)disp=true;
+      info.strips++;dispScale=[rw/W,rh/H];
       let stop=false;
       if(++strip>=stripN){strip=0;accN++;disp=true;
         if(gpuT.ok&&gpuT.ref)stripN=refStrips();
@@ -2133,17 +2244,17 @@ function frame(now){
         if(accN>=refineTarget()){stop=true;
           if(refineScale<1&&!exportPending){refineScale=Math.min(1,refineScale*1.6);if(refineScale>.9)refineScale=1;accN=0}
           else if(exportPending)finishExport();
-        }else if(thumbQueue.length&&accN>=4&&accN%3===0){stop=true;info.skip=true;const job=thumbQueue.shift();try{job()}catch(e){console.warn(e)}}
+        }else if(thumbQueue.length&&accN>=4&&accN%3===0&&thumbReady()){stop=true;info.skip=true;const job=thumbQueue.shift();try{job()}catch(e){console.warn(e)}}
       }
       if(stop||stripN!==1)break;
     }
     if(gpuT.ok&&gpuT.ref)spf=clamp(Math.floor(REF_BUDGET/Math.max(.05,gpuT.ref*refineScale*refineScale)),1,16);
     // the full-screen display/denoise pass runs once per frame at most: during the first sample (so strips are seen
     // arriving), when a sample finishes, or every 250 ms
-    if(disp||(now-lastDispT>250&&(accN>0||booting))){lastDispT=now;dispDenoise=denoiseFor(accN)*refineScale*refineScale;displayPass(acc[cur],null,W,H,dispScale[0],dispScale[1])}
-    gpuEnd(info);
+    if(disp||(now-lastDispT>250&&accN>0)){lastDispT=now;dispDenoise=denoiseFor(accN)*refineScale*refineScale;displayPass(acc[cur],null,W,H,dispScale[0],dispScale[1])}
+    gpuEnd(info)}
   }else{
-    if(thumbQueue.length){const job=thumbQueue.shift();try{job()}catch(e){console.warn(e)}displayPass(acc[cur],null,W,H,dispScale[0],dispScale[1])}
+    if(!thumbQueue.length)idleBuild(now);else if(thumbReady()){const job=thumbQueue.shift();try{job()}catch(e){console.warn(e)}displayPass(acc[cur],null,W,H,dispScale[0],dispScale[1])}
   }
   prevMoving=moving;
   updateRing(moving);updateGizmo();if(tedDirty&&now-tedDrawT>60)drawTed();
@@ -2174,14 +2285,14 @@ function drawPick(ndc,ignore){
 }
 const pickResult=()=>({p:[pickBuf[0],pickBuf[1],pickBuf[2]],id:Math.round(pickBuf[3])});
 function pick(ndc,ignore=-1){
-  if(!P_PICK)return cpuPick(ndc);
+  if(!ok(P_PICK))return cpuPick(ndc);
   drawPick(ndc,ignore);gl.readPixels(0,0,1,1,gl.RGBA,gl.FLOAT,pickBuf);
   return pickResult();
 }
 const pbo=gl.createBuffer();gl.bindBuffer(gl.PIXEL_PACK_BUFFER,pbo);gl.bufferData(gl.PIXEL_PACK_BUFFER,16,gl.STREAM_READ);gl.bindBuffer(gl.PIXEL_PACK_BUFFER,null);
 let pickJob=null,pickNext=null;
 function pickAsync(ndc,ignore,cb){
-  if(!P_PICK){cb(cpuPick(ndc));return}
+  if(!P_PICK.used){cb(cpuPick(ndc));return}
   if(pickJob){pickNext={ndc,ignore,cb};return}          // one in flight; keep only the newest request
   drawPick(ndc,ignore);
   gl.bindBuffer(gl.PIXEL_PACK_BUFFER,pbo);gl.bufferData(gl.PIXEL_PACK_BUFFER,16,gl.STREAM_READ);  // fresh storage each time (avoids Chrome dropping its readback shadow copy)
@@ -2658,7 +2769,8 @@ async function decodeViaCanvas(file){const bmp=await createImageBitmap(file);con
   const px=x.getImageData(0,0,c.width,c.height).data,v=new Float32Array(c.width*c.height);for(let k=0;k<v.length;k++)v[k]=(px[k*4]*.2126+px[k*4+1]*.7152+px[k*4+2]*.0722)/255;
   return {w:c.width,h:c.height,v,depth:8}}
 // total height (fractal + mountains + painting) at heightmap resolution: GPU when it can, else the CPU mirror
-function totalHMgrid(){if(GE){bakeTotal(GE.OUT);return readTarget(GE.OUT)}
+function gpuTotal(){const T=makeTarget(HM,HM,F32N,gl.NEAREST);bakeTotal(T);const r=readTarget(T);freeTarget(T);return r}
+function totalHMgrid(){if(GE&&need(P_BAKE))return gpuTotal();
   const t=new Float32Array(HM*HM),oct=Math.min(S.terrain.oct,8);for(let j=0;j<HM;j++)for(let i=0;i<HM;i++)t[j*HM+i]=terrainH(((i+.5)/HM-.5)*HMS,((j+.5)/HM-.5)*HMS,oct);return t}
 function resampleTo(g,N){const o=new Float32Array(N*N);for(let j=0;j<N;j++)for(let i=0;i<N;i++){const u=clamp((i+.5)/N*g.w-.5,0,g.w-1),v=clamp((j+.5)/N*g.h-.5,0,g.h-1);
   const i0=Math.min(Math.floor(u),g.w-2<0?0:g.w-2),j0=Math.min(Math.floor(v),g.h-2<0?0:g.h-2),fu=u-i0,fv=v-j0,i1=Math.min(i0+1,g.w-1),j1=Math.min(j0+1,g.h-1);
@@ -2689,6 +2801,7 @@ async function exportHeightmap(){
 const framed=(()=>{try{return window.top!==window}catch(e){return true}})();
 
 function buildTerrain(b){
+  for(const P of [P_LIVE,P_SCENE,P_PRE,...(GE?Object.values(GE.P):[])])build(P);
   b.append(section('Presets — hover to preview',presetGrid(TERRAIN_PRESETS,applyTerrain)));
   b.append(section('Shape',
     slider('Height',()=>S.terrain.height,v=>S.terrain.height=v,10,600,1),
@@ -2768,11 +2881,11 @@ function buildRender(b){
   b.append(section('Speed-ups',
     seg('Fast start',[[true,'On'],[false,'Off']],()=>S.render.prepass,v=>{S.render.prepass=v}),
     seg('Denoise',[[true,'On'],[false,'Off']],()=>S.render.denoise,v=>{S.render.denoise=v}),
-    P_BAKE?seg('Terrain cache',[[true,'On'],[false,'Off']],()=>S.render.bake!==false,v=>{S.render.bake=v}):null,
-    P_SHAD?seg('Shadow map',[[true,'On'],[false,'Off']],()=>S.render.shadowMap!==false,v=>{S.render.shadowMap=v}):null,
+    !off(P_BAKE)?seg('Terrain cache',[[true,'On'],[false,'Off']],()=>S.render.bake!==false,v=>{S.render.bake=v}):null,
+    !off(P_SHAD)?seg('Shadow map',[[true,'On'],[false,'Off']],()=>S.render.shadowMap!==false,v=>{S.render.shadowMap=v}):null,
     extF?seg('Smart samples',[[true,'On'],[false,'Off']],()=>S.render.adaptive!==false,v=>{S.render.adaptive=v}):null,
-    P_REPRO?seg('Motion reuse',[[true,'On'],[false,'Off']],()=>S.render.repro!==false,v=>{S.render.repro=v}):null,
-    el('p',{class:'note',text:P_PRE?'Fast start traces a tiny depth image first so every pixel skips the empty air. Denoise smooths the first few refining passes. Terrain cache stores the land in GPU memory so every ray step is one lookup instead of the whole fractal. Shadow map stores the land’s shadow for the current sun, so shadows and light shafts are lookups too (it rebuilds when the sun stops moving). Smart samples stops refining each pixel once its noise is gone (sky, haze, plain ground), so the rest of the picture and the final render finish sooner. Motion reuse draws a quarter of the pixels of each moving frame and carries the rest over from the frame before, so moving views are sharper at the same speed. Leave all on unless something looks wrong.':'Fast start needs float render targets, which this graphics card doesn\'t offer. Denoise still works.'})));
+    !off(P_REPRO)?seg('Motion reuse',[[true,'On'],[false,'Off']],()=>S.render.repro!==false,v=>{S.render.repro=v}):null,
+    el('p',{class:'note',text:!off(P_PREB)?'Fast start traces a tiny depth image first so every pixel skips the empty air. Denoise smooths the first few refining passes. Terrain cache stores the land in GPU memory so every ray step is one lookup instead of the whole fractal. Shadow map stores the land’s shadow for the current sun, so shadows and light shafts are lookups too (it rebuilds when the sun stops moving). Smart samples stops refining each pixel once its noise is gone (sky, haze, plain ground), so the rest of the picture and the final render finish sooner. Motion reuse draws a quarter of the pixels of each moving frame and carries the rest over from the frame before, so moving views are sharper at the same speed. Leave all on unless something looks wrong.':'Fast start needs float render targets, which this graphics card doesn\'t offer. Denoise still works.'})));
   b.append(section('Light',
     seg('Object shadows',[[true,'On'],[false,'Off']],()=>S.render.objShadows!==false,v=>{S.render.objShadows=v}),
     seg('Cloud shadows',[[true,'On'],[false,'Off']],()=>S.render.cloudShadows!==false,v=>{S.render.cloudShadows=v}),
@@ -2783,13 +2896,13 @@ function buildRender(b){
     slider('Focus distance',()=>S.cam.focus,v=>S.cam.focus=v,5,5000,1),
     el('div',{class:'btnrow'},el('button',{class:'btn',text:'Click to focus',onclick:()=>{focusPick=true;cv.style.cursor='crosshair';toast('Click the spot that should be sharp')}}),el('button',{class:'btn',text:'Focus on centre',onclick:()=>{const pk=pick([0,0]);if(pk.id!==-1){S.cam.focus=len(sub(pk.p,S.cam.pos));refreshLabValues();markDirty();toast('Focused at '+Math.round(S.cam.focus)+' m')}}})),
     slider('Exposure',()=>S.render.exposure,v=>S.render.exposure=v,.2,3,.01)));
-  const O=S.render.out,onote=el('p',{class:'note',text:''});const upd=()=>{onote.textContent=P_POST?outNote():'This graphics card can\'t render off screen, so the image is the window size.';updateFrameGuide();scheduleSave()};
+  const O=S.render.out,onote=el('p',{class:'note',text:''});const upd=()=>{onote.textContent=!off(P_POST)?outNote():'This graphics card can\'t render off screen, so the image is the window size.';updateFrameGuide();scheduleSave()};
   const num=(get,set,lbl)=>{const i=el('input',{type:'number',class:'num',min:16,max:8192,step:1,'aria-label':lbl});i.value=get();i.addEventListener('input',()=>{const v=+i.value;if(v>=16&&v<=8192){set(Math.round(v));upd()}});return i};
   b.append(section('Render image',
-    P_POST?seg('Size',OUT_SIZES,()=>O.size,v=>{O.size=v;if(v==='custom'){const [w,h]=outDims();O.w=O.w||w;O.h=O.h||h}openLab('render',true)},'stack',true):null,
-    P_POST&&O.size==='custom'?el('div',{class:'segrow'},el('span',{text:'Pixels'}),el('div',{style:'display:grid;grid-template-columns:1fr auto 1fr;gap:6px;align-items:center'},num(()=>O.w,v=>O.w=v,'Width in pixels'),el('span',{text:'×',style:'color:var(--dim)'}),num(()=>O.h,v=>O.h=v,'Height in pixels'))):null,
-    P_POST?seg('Samples',OUT_Q.map(q=>[q[0],q[1]]),()=>O.samples,v=>{O.samples=v;upd()},'',true):null,
-    P_POST?seg('Format',OUT_FMT,()=>O.fmt,v=>{O.fmt=v;upd()},'stack',true):null,
+    !off(P_POST)?seg('Size',OUT_SIZES,()=>O.size,v=>{O.size=v;if(v==='custom'){const [w,h]=outDims();O.w=O.w||w;O.h=O.h||h}openLab('render',true)},'stack',true):null,
+    !off(P_POST)&&O.size==='custom'?el('div',{class:'segrow'},el('span',{text:'Pixels'}),el('div',{style:'display:grid;grid-template-columns:1fr auto 1fr;gap:6px;align-items:center'},num(()=>O.w,v=>O.w=v,'Width in pixels'),el('span',{text:'×',style:'color:var(--dim)'}),num(()=>O.h,v=>O.h=v,'Height in pixels'))):null,
+    !off(P_POST)?seg('Samples',OUT_Q.map(q=>[q[0],q[1]]),()=>O.samples,v=>{O.samples=v;upd()},'',true):null,
+    !off(P_POST)?seg('Format',OUT_FMT,()=>O.fmt,v=>{O.fmt=v;upd()},'stack',true):null,
     el('div',{class:'btnrow'},el('button',{class:'btn pri',text:'Render image',onclick:startRender})),onote,
     el('p',{class:'note',text:'Renders off screen in tiles, at any size up to 8192 px, with the selection hidden. Depth of field, soft shadows and anti-aliasing come out as in the refined view. The dimmed edges show what falls outside the frame.'})));
   upd();
@@ -2840,9 +2953,10 @@ function updateGizmo(){const g=$('#gizmo');const o=selected();
   const isM=o.type==='mountain',isL=o.type==='light';$('#gmode').style.display=isM||isL?'none':'';$('#gdice').style.display=isM?'none':'';$('#gmode').textContent=MODES[o.mode]||'Solid'}
 $('#gmode').onclick=cycleMode;$('#gmat').onclick=()=>openLab('object');$('#gdice').onclick=()=>{const o=selected();if(o)randomMat(o)};$('#gdup').onclick=duplicateSel;$('#gdel').onclick=deleteSel;
 let ringLast='';
-function updateRing(moving){const m=refineTarget();const done=refineScale>=1&&accN>=m;const k=moving?0:refineScale<1?refineScale*.6+.4*accN/m:accN/m;let t;
+function updateRing(moving){const m=refineTarget();const done=refineScale>=1&&accN>=m;const k=!boot.pic||!boot.main()?boot.frac():moving?0:refineScale<1?refineScale*.6+.4*accN/m:accN/m;let t;
   if(rj){t=`Rendering ${Math.round((rj.f||0)*100)}%`;if(t!==ringLast){$('#ringt').textContent=t;$('#ringc').setAttribute('stroke-dashoffset',(53.4*(1-(rj.f||0))).toFixed(1));ringLast=t}return}
-  if(exportPending)t=`Rendering ${accN}/${m}`;else if(moving)t=`Live · ${Math.round(scale*100)}%`;else if(refineScale<1)t=`Sharpening · ${Math.round(refineScale*100)}%`;else if(!done)t=`Refining ${accN}/${m}`;else t='Ready';
+  if(!boot.pic||(!moving&&accN===0&&refineScale<=1&&!ok(sceneProg(1,bakeOn()))&&!off(sceneProg(1,bakeOn())))){t='Preparing…'}
+  else if(exportPending)t=`Rendering ${accN}/${m}`;else if(moving)t=`Live · ${Math.round(scale*100)}%`;else if(refineScale<1)t=`Sharpening · ${Math.round(refineScale*100)}%`;else if(!done)t=`Refining ${accN}/${m}`;else t='Ready';
   if(t!==ringLast){$('#ringt').textContent=t;$('#ringc').setAttribute('stroke-dashoffset',(53.4*(1-k)).toFixed(1));ringLast=t}}
 
 /* ---------------- export / files ---------------- */
@@ -2862,31 +2976,7 @@ $('#modal').addEventListener('click',e=>{if(e.target.id==='modal'&&!rj)closeModa
 // Pixel positions, noise and the cone prepass all use the tile's offset in the whole picture (uTileOff), so tiles
 // join without seams. EXR is written from the OpenEXR file-layout specification (scanline, HALF, ZIP); the 16-bit
 // PNG uses the same small PNG coder as the heightmaps.
-const FS_POST=`#version 300 es
-precision highp float;precision highp int;precision highp sampler2D;
-uniform sampler2D uTex;uniform vec2 uOff,uFull,uTileOff;uniform float uExposure,uDenoise;uniform int uMode;out vec4 o;
-vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.,1.);}
-vec3 tmq(vec3 c){return c/(1.+c);}
-vec3 fetch(ivec2 p){return texelFetch(uTex,clamp(p,ivec2(0),textureSize(uTex,0)-1),0).rgb;}
-// smartDeNoise (Michele Morrone, BSD-2-Clause), as in the display pass, on whole-texel taps
-vec3 smartDeNoise(ivec2 p){
-  const float sigma=1.5,threshold=0.09;const int radius=3;
-  float invSigmaQx2=.5/(sigma*sigma),invThresholdSqx2=.5/(threshold*threshold);
-  vec3 cq=tmq(fetch(p));float z=0.;vec3 a=vec3(0);
-  for(int dx=-radius;dx<=radius;dx++){int pt=int(sqrt(float(radius*radius-dx*dx)));
-    for(int dy=-pt;dy<=pt;dy++){vec2 d=vec2(dx,dy);vec3 w=fetch(p+ivec2(dx,dy));vec3 dc=tmq(w)-cq;
-      float f=exp(-dot(d,d)*invSigmaQx2)*exp(-dot(dc,dc)*invThresholdSqx2);z+=f;a+=f*w;}}
-  return a/z;}
-void main(){ivec2 p=ivec2(gl_FragCoord.xy)+ivec2(uOff);vec3 c=fetch(p);
-  if(uDenoise>0.001)c=mix(c,smartDeNoise(p),uDenoise);
-  c*=uExposure;
-  if(uMode==1){o=vec4(max(c,0.),1);return;}   // EXR: linear light, no tone curve, no vignette
-  c=aces(c);c=pow(c,vec3(1./2.2));
-  vec2 q=(gl_FragCoord.xy+uTileOff)/uFull-0.5;c*=1.-0.22*dot(q,q)*1.6;
-  o=vec4(c,1);}`;
-const P_POST=extF?(()=>{try{return program(FS_POST,true)}catch(e){console.warn('tiled render unavailable',e.message);return null}})():null;
 const RT=256,RM=4;   // tile interior and margin (the margin is a multiple of the prepass cell, so prepass blocks line up)
-const F32N=[gl.RGBA32F,gl.RGBA,gl.FLOAT];
 const OUT_SIZES=[['window','Window'],['hd','1080p'],['2k','1440p'],['4k','4K'],['custom','Custom']];
 const OUT_DIMS={hd:[1920,1080],'2k':[2560,1440],'4k':[3840,2160]};
 const OUT_Q=[[16,'Draft'],[64,'Good'],[256,'Best'],[1024,'Final']];
@@ -2921,14 +3011,14 @@ function toHalf(v){if(!(v<65504))v=v!==v?0:65504;f32b[0]=v;const x=u32b[0],s=(x>
   let hv=s|(e<<10)|(m>>>13);if(m&0x1000)hv++;return hv}
 function startRender(){
   if(rj)return;
-  if(!P_POST){startExport();return}   // no float render targets: the old window-size path
+  if(!need(P_POST)){startExport();return}   // no float render targets: the old window-size path
   if(ero)finishErosion();
   const [w,h]=outDims(),o=S.render.out,N=o.samples;
   const tiles=[];const nx=Math.ceil(w/RT),ny=Math.ceil(h/RT);for(let ty=ny-1;ty>=0;ty--)for(let tx=0;tx<nx;tx++)tiles.push([tx*RT,ty*RT]);
   let buf;try{buf=new Uint16Array(w*h*3)}catch(e){toast('Not enough memory for that size. Try a smaller one.');return}
   const TS=RT+2*RM;
   rj={w,h,N,fmt:o.fmt,tiles,ti:0,n:0,k:1,buf,cam:outCam(w,h),acc:[makeTarget(TS,TS,F32N,gl.NEAREST),makeTarget(TS,TS,F32N,gl.NEAREST)],c:0,
-    preT:P_PRE?makeTarget(TS/PC,TS/PC,[gl.R32F,gl.RED,gl.FLOAT],gl.NEAREST):null,post:makeTarget(RT,RT,F32N,gl.NEAREST),px:new Float32Array(RT*RT*4),
+    preT:extF?makeTarget(TS/PC,TS/PC,[gl.R32F,gl.RED,gl.FLOAT],gl.NEAREST):null,post:makeTarget(RT,RT,F32N,gl.NEAREST),px:new Float32Array(RT*RT*4),
     t0:performance.now(),tw:performance.now(),state:'wait',syncs:[],den:S.render.denoise?denoiseFor(N):0,preDone:false,preOn:false,exposure:S.render.exposure};
   // overlay with a live preview of the tiles as they finish
   const maxW=Math.min(720,innerWidth-80),maxH=innerHeight*.58;let pw=maxW,ph=pw*h/w;if(ph>maxH){ph=maxH;pw=ph*w/h}
@@ -2945,10 +3035,10 @@ function startRender(){
 }
 // edge tiles render only their real size (plus margin), so a thin strip at the top costs what it shows
 const tileWH=(x0,y0)=>[Math.min(RT,rj.w-x0)+2*RM,Math.min(RT,rj.h-y0)+2*RM];
-function tilePre(ox,oy){if(!rj.preT||!S.render.prepass||rj.cam.aperture>0)return false;const T=rj.preT,[tw,th]=tileWH(ox+RM,oy+RM);
-  gl.bindFramebuffer(gl.FRAMEBUFFER,T.f);gl.viewport(0,0,Math.min(T.w,Math.ceil(tw/PC)+1),Math.min(T.h,Math.ceil(th/PC)+1));gl.useProgram(P_PRE.prog);   // +1: the 3x3 min reads one block past the edge
-  setUniforms(P_PRE,{res:[rj.w,rj.h],quality:0,frame:frameNo++,cam:rj.cam,tileOff:[ox,oy],hideSel:true});gl.drawArrays(gl.TRIANGLES,0,3);return true}
-function tileSample(ox,oy){const P=P_SCENE,A=rj.acc[rj.c],B=rj.acc[1-rj.c];
+function tilePre(ox,oy){const P=pickProg(P_PREB,P_PRE,bakeOn());if(!rj.preT||!need(P)||!S.render.prepass||rj.cam.aperture>0)return false;const T=rj.preT,[tw,th]=tileWH(ox+RM,oy+RM);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,T.f);gl.viewport(0,0,Math.min(T.w,Math.ceil(tw/PC)+1),Math.min(T.h,Math.ceil(th/PC)+1));gl.useProgram(P.prog);   // +1: the 3x3 min reads one block past the edge
+  setUniforms(P,{res:[rj.w,rj.h],quality:0,frame:frameNo++,cam:rj.cam,tileOff:[ox,oy],hideSel:true});gl.drawArrays(gl.TRIANGLES,0,3);return true}
+function tileSample(ox,oy){const P=sceneProg(1,bakeOn());if(!need(P))return;const A=rj.acc[rj.c],B=rj.acc[1-rj.c];
   const [tw,th]=tileWH(ox+RM,oy+RM);gl.bindFramebuffer(gl.FRAMEBUFFER,A.f);gl.viewport(0,0,tw,th);gl.useProgram(P.prog);
   gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,B.t);gl.uniform1i(U(P,'uPrev'),0);
   setUniforms(P,{res:[rj.w,rj.h],quality:1,blend:1/(rj.n+1),frame:frameNo++,hideSel:true,pre:rj.preOn,preTex:rj.preT,sample:rj.n,cam:rj.cam,tileOff:[ox,oy]});
@@ -2972,7 +3062,7 @@ function finishTile(x0,y0){const P=P_POST,J=rj;
 function updateRender(now,dt){
   const J=rj;if(J.state==='encode')return;
   if(J.state==='wait'){   // let the terrain cache and the shadow map settle first, so tiles match the viewport
-    const ready=(!P_BAKE||S.render.bake===false||bakeOK)&&shadowReady()&&(!cm.job||!P_CMAP);
+    const ready=(!bakeWanted()||bakeOK)&&shadowReady()&&(!cm.job||P_CMAP.some(off))&&boot.main();
     if(!ready&&now-J.tw<8000)return;J.state='run';J.t0=now}
   // pacing: a fence after each batch of samples. No new work goes out until the GPU has finished the last batch,
   // so it never runs ahead of the page (that is what made long stalls), and the batch size follows how long the
@@ -3087,7 +3177,7 @@ const restored=loadSaved();
 if(!restored)seedScene();
 repack();lastSnap=snap();updUndo();buildDots();resize();
 requestAnimationFrame(frame);
-setTimeout(()=>toast(LITE?'Running the lighter renderer on this graphics card (no reflections or light shafts)':restored?'Welcome back — your world was autosaved':'Drag to orbit · drag the sun · WASD to fly · add things from the top bar'),400);
+setTimeout(()=>toast(restored?'Welcome back — your world was autosaved':'Drag to orbit · drag the sun · WASD to fly · add things from the top bar'),400);
 // v17 benchmark: ms per frame of the live and refining programs at a fixed size (min of n rounds, forced to finish by a readback)
 function bench(n=8,w=512,h=320){const A=makeTarget(w,h),B=makeTarget(w,h),px=new Float32Array(4),out={};
   const cam=JSON.parse(JSON.stringify(S.cam)),hist={cam,w,h};
@@ -3095,12 +3185,12 @@ function bench(n=8,w=512,h=320){const A=makeTarget(w,h),B=makeTarget(w,h),px=new
   scenePass(B,A,w,h,0,1,{hideSel:true});gl.readPixels(0,0,1,1,gl.RGBA,gl.FLOAT,px);
   for(const [k,q] of [['live',0],['refine',1]]){run(q,0);const a=[];for(let i=0;i<n;i++)a.push(run(q,i));a.sort((x,y)=>x-y);out[k]=+a[0].toFixed(2);out[k+'Med']=+a[n>>1].toFixed(2)}
   freeTarget(A);freeTarget(B);gl.bindFramebuffer(gl.FRAMEBUFFER,null);return out}
-window.__mesa={bench,hm:{export:exportHeightmap,import:importHeightmap,decodePNG,clear:()=>{pendingHmap=hmap.slice();hmap=new Float32Array(HM*HM);uploadHmap();changed();commit()}},erode:{start:startErosion,steps:n=>{erodeSteps(n);gl.finish();return ero&&ero.step},finish:finishErosion,running:()=>!!ero,gpu:!!GE},totalHM:()=>{if(!GE)return null;bakeTotal(GE.OUT);return readTarget(GE.OUT)},brushAt:(mode,x,z,frames=30,dt=1/60)=>{S.brush.mode=mode;pendingHmap=hmap.slice();ensureBaseHM();stroke={x,z,flat:terrainH(x,z,6),active:true};const t0=performance.now();for(let i=0;i<frames;i++){updateBrush(dt);updateBake(performance.now()+1e4)}gl.finish();const ms=(performance.now()-t0)/frames;stroke=null;refreshHmapMax();repack();commit();return ms},repack:()=>{repack()},S:()=>S,pick,openLab,makeObject,markDirty,accN:()=>accN,setQ:q=>{S.render.quality=q;W=0;resize()},
-  speed:(o={})=>{Object.assign(S.render,o);markDirty();return {prepass:S.render.prepass&&!!P_PRE,denoise:S.render.denoise,adaptive:S.render.adaptive!==false&&!!extF,repro:S.render.repro!==false&&!!P_REPRO,bake:S.render.bake!==false&&!!P_BAKE,shadowMap:S.render.shadowMap!==false&&!!P_SHAD}},
+window.__mesa={bench,hm:{export:exportHeightmap,import:importHeightmap,decodePNG,clear:()=>{pendingHmap=hmap.slice();hmap=new Float32Array(HM*HM);uploadHmap();changed();commit()}},erode:{start:startErosion,steps:n=>{erodeSteps(n);gl.finish();return ero&&ero.step},finish:finishErosion,running:()=>!!ero,gpu:!!GE},totalHM:()=>GE&&need(P_BAKE)?gpuTotal():null,brushAt:(mode,x,z,frames=30,dt=1/60)=>{S.brush.mode=mode;pendingHmap=hmap.slice();ensureBaseHM();stroke={x,z,flat:terrainH(x,z,6),active:true};const t0=performance.now();for(let i=0;i<frames;i++){updateBrush(dt);updateBake(performance.now()+1e4)}gl.finish();const ms=(performance.now()-t0)/frames;stroke=null;refreshHmapMax();repack();commit();return ms},repack:()=>{repack()},S:()=>S,pick,openLab,makeObject,markDirty,accN:()=>accN,setQ:q=>{S.render.quality=q;W=0;resize()},
+  speed:(o={})=>{Object.assign(S.render,o);markDirty();return {prepass:S.render.prepass&&!off(P_PREB),denoise:S.render.denoise,adaptive:S.render.adaptive!==false&&!!extF,repro:S.render.repro!==false&&!off(P_REPRO),bake:bakeWanted(),shadowMap:S.render.shadowMap!==false&&!off(P_SHAD)}},
   set:(path,v)=>{const ks=path.split('.');let o=S;while(ks.length>1)o=o[ks.shift()];o[ks[0]]=v;changed();return v},
   terrainH:(x,z,o)=>terrainH(x,z,o),runFilter,select,
   render:{start:(o={})=>{Object.assign(S.render.out,o);startRender();return outDims()},cancel:cancelRender,state:()=>rj?{state:rj.state,f:rj.f||0,ti:rj.ti,tiles:rj.tiles.length,k:rj.k}:null,last:()=>window.__mesaLast||null,dims:outDims,estimate:outEstimate,toHalf},
-  info:()=>({bakeAvailable:!!P_BAKE,bakeOK,shadowMap:shadOK,bakeFloat32:!!extFL,acc32:acc[0]&&W*H<=5e6&&!!extFL,adaptive:S.render.adaptive!==false&&!!extF,prepassAvailable:!!P_PRE,pickAsync:!!P_PICK,lite:LITE,gpu:gpuName(),stripN,scale,refineScale,spf,gpuLive:gpuT.live,gpuRef:gpuT.ref,timer:!!extT&&!gpuT.off,repro:!!P_REPRO&&S.render.repro!==false})};
+  info:()=>({bakeAvailable:!off(P_BAKE),bakeOK,shadowMap:shadOK,bakeFloat32:!!extFL,acc32:acc[0]&&W*H<=5e6&&!!extFL,adaptive:S.render.adaptive!==false&&!!extF,prepassAvailable:!off(P_PREB),pickAsync:!off(P_PICK),lite:LITE,gpu:gpuName(),stripN,scale,refineScale,spf,gpuLive:gpuT.live,gpuRef:gpuT.ref,timer:!!extT&&!gpuT.off,repro:!off(P_REPRO)&&S.render.repro!==false})};
 }
 </script>
 </body>
