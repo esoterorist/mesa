@@ -532,8 +532,9 @@ int rayMask(vec3 ro,vec3 rd,float cone){int m=0;
     vec3 oc=ro-uObjA[i].xyz;float bb=dot(oc,rd);R+=1.3*cone*(max(-bb,0.)+R);float q=bb*bb-dot(oc,oc)+R*R;if(q>=0.&&-bb+sqrt(q)>=0.)m|=1<<i;}
   return m;}
 // t0: a distance known to be empty along this ray (from the cone prepass), so the march can start there
+float gDrop=0.;   /* v17: a march that ran out of steps in thin air above the ground: how far below it the ground lies */
 vec2 march(vec3 ro,vec3 rd,float tmax,int steps,bool hq,float t0){
-  float t=t0;
+  float t=t0,ta=t0,tb=0.,db=0.;int nb=0;gDrop=0.;
   if(ro.y>uMaxH){if(rd.y>=0.)return vec2(-1);t=max(t,(ro.y-uMaxH)/(-rd.y));}
   float id=-1.,lastD=1e9;
   // the terrain distance is only a bound-ish estimate, so on cliffs the prepass can land just inside rock:
@@ -547,11 +548,13 @@ vec2 march(vec3 ro,vec3 rd,float tmax,int steps,bool hq,float t0){
     if(r.x<eps){if(first&&backs<3){backs++;t*=0.75;continue;}
       // overshot into the rock (steep cliffs): interpolate back to the surface between the last two samples
       // (linear/secant refinement, as in Inigo Quilez's terrain-marching article). Stops dark, self-shadowed patches.
-      if(r.x<0.&&lastD<1e8)t=t-lastD+lastD*lastD/(lastD-r.x);
+      // v17: and look again there, up to twice: one guess missed curved cliffs by metres, which speckled their snow
+      if(r.x<0.&&lastD<1e8){tb=t;db=r.x;t=ta+(tb-ta)*lastD/(lastD-db);if(++nb<3)continue;}
       return vec2(t,r.y);}
-    first=false;
-    t+=r.x;lastD=r.x;id=r.y;}
-  if(lastD<t*0.02&&t<tmax)return vec2(t,id);
+    first=false;ta=t;lastD=r.x;id=r.y;
+    if(nb>0){t+=(tb-t)*r.x/(r.x-db);if(++nb>3)return vec2(t,r.y);}else t+=r.x;}
+  /* v17: out of steps (far, grazing rays): the ground below the last sample, not a point in the air (it was shaded as a summit: a pale line under the horizon) */
+  if(lastD<t*0.02&&t<tmax){if(id<0.5&&!gNoT)gDrop=lastD/uTStep;return vec2(ta,id);}
   return vec2(-1);
 }
 vec3 mapNormal(vec3 p,float t,int oct){float e=0.0006*t+0.01;vec3 n=vec3(0);
@@ -1222,7 +1225,7 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
             if(m>0.&&int(uObjD[i].x+0.5)!=1)gl*=smoothstep(0.92,1.08,length(o+d*m));}col+=uSunCol*min(gl,12.);}}
       if(MAXB>1&&hq&&b<MAXB-1){nthr=vec3(F);cont=true;}else{rthr=vec3(F)*(prim?1.:smoothstep(0.,4.,tw));rrough=-2.*sg;}
     }else if(hit){
-      tEnd=th;int id=int(h.y);vec3 p=ro+rd*th;
+      tEnd=th;int id=int(h.y);vec3 p=ro+rd*th;p.y-=gDrop;
       vec3 n=calcNormal(p,th,id,prim?(hq?fineOct(th):uTOct):max(uTOct-2,3),hqp);
       Mat m;col=surfBasic(p,n,rd,id,th,hqp,prim?(hq?44:20):(hq?20:0),m);
       bool shiny=id>0&&m.rough<0.3;float nv=clamp(dot(n,-rd),0.,1.);vec3 E=vec3(0);
