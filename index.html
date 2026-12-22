@@ -676,12 +676,13 @@ vec3 ambient(){return mix(uHorizon,uZenith,0.6)*0.9+0.01;}
 float cloudRaw(vec2 xz,int o){vec2 q=xz*0.0011/uCloudSize+vec2(5.3,1.7);return fbm2(q,o)*0.75+0.5;}
 float cloudCov(float raw){float thr=mix(0.95,0.15,uCloudCover);return smoothstep(thr,thr+mix(0.02,0.45,uCloudSoft),raw);}
 // volumetric cloud density: the same 2D coverage field, given a flat base and a domed top, plus 3D detail
+float gCw=0.;   /* v17: extra softness of the density edge, as much as the field changes over one march step (moving frames: few steps, no slices) */
 float cloudDens(vec3 p,int o){
   float hf=(p.y-uCloudHeight)/uCloudThick;if(hf<0.||hf>1.)return 0.;
   float thr=mix(0.95,0.15,uCloudCover);float r=cloudRaw(p.xz,o);
   if(o>3)r+=0.08*noise3(p*(0.0055/uCloudSize));
   float s=r-thr-hf*hf*0.32-(1.-smoothstep(0.,0.12,hf))*0.1;
-  return clamp(s/mix(0.03,0.35,uCloudSoft),0.,1.);
+  return clamp(s/(mix(0.03,0.35,uCloudSoft)+gCw),0.,1.);
 }
 float cloudSl(){return 0.016*(0.6+0.8*uCloudDark);}   // extinction per metre at full density
 #define CM_LOD 10.
@@ -726,7 +727,7 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
     float ta=(uCloudHeight-ro.y)/rd.y,tb=(uCloudHeight+uCloudThick-ro.y)/rd.y;
     float t0=max(min(ta,tb),0.),t1=min(min(max(ta,tb),tEnd),t0+9000.);
     if(t1<=t0)return vec4(0);
-    bool hq=HQ;int N=hq?30:10;float dt=(t1-t0)/float(N);float t=t0+dt*(hq?rnd():0.5);
+    bool hq=HQ;int N=hq?30:10;float dt=(t1-t0)/float(N);float t=t0+dt*(hq?rnd():0.5);gCw=hq?0.:min(dt*(0.0006*length(rd.xz)/uCloudSize+0.3*abs(rd.y)/uCloudThick),0.3);
     float mu=dot(rd,uSunDir);float ph=mix(hg(mu,0.6),hg(mu,-0.25),0.4);
     float sl=cloudSl();vec3 L=vec3(0);float T=1.;
     for(int i=ZERO;i<N;i++){
@@ -1096,6 +1097,7 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
           float thr=mix(0.95,0.15,uCloudCover),wd=mix(0.02,0.45,uCloudSoft)+w;float cc=smoothstep(thr-w*0.5,thr-w*0.5+wd,f.x*0.75+0.5);
           vec3 am=ambient();float lt=1.-clamp(0.45-0.25*cc,0.,1.)*0.85;
           vec3 cl=mix(am*0.7*(1.-uCloudDark*0.75)+uSunCol*0.05,uSunCol*1.1+am*0.55,lt)*mix(1.,0.45,uCloudDark*smoothstep(0.4,1.,cc));
+          if(uCloudVol==1)cl=uSunCol*exp(-cc*uCloudThick*0.22*cloudSl())*0.7*mix(hg(dot(sd,uSunDir),0.6),hg(dot(sd,uSunDir),-0.25),0.4)+am*0.6*(1.-0.6*uCloudDark);   /* thick clouds are dark from below (as in clouds()): a storm's mirror image was white */
           float tcl=uCloudHeight/sd.y;cl=mix(cl,uHorizon,1.-exp(-tcl*uHaze*0.00007));
           fc=mix(fc,cl,cc*exp(-tcl*0.000035)*smoothstep(0.,0.06,sd.y));}
         if(kd==2){float F=(0.02+0.98*pow(1.-clamp(sd.y+0.04,0.,1.),5.))*smoothstep(0.,4.,tp);fc=mix(uWaterCol*(ambient()*0.55+uSunCol*clamp(uSunDir.y,0.,1.)*0.35),fc,F);}
