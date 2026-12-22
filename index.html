@@ -273,6 +273,11 @@ body.noui #bar,body.noui #panel,body.noui #dots,body.noui #ring,body.noui #gizmo
       facets drawn in proportion to their visibility by mirroring the slope (Heitz & d'Eon, EGSR 2014).
   - Live reflections (v17): own code; screen-space reflections from the previous frame (Stachowiak, "Stochastic Screen-Space
       Reflections", SIGGRAPH 2015; McGuire & Mara, JCGT 2014) with the hit found on the height cache instead of the depth buffer.
+  - Bounce light (v17): horizon walk over the height cache per azimuth, gathering the light of every newly visible
+      stretch of ground (the heightfield form of Bavoil et al., "Image-space horizon-based ambient occlusion", SIGGRAPH
+      2008, and Mayaux / Therrien et al., "Screen Space Indirect Lighting with Visibility Bitmask", 2023: the sector idea
+      only), kept as first-order spherical harmonics (Ramamoorthi & Hanrahan, SIGGRAPH 2001). Colour bleeding from
+      objects: sphere form factors as in Quilez's "sphere ambient occlusion". Own code.
 */
 {
 'use strict';
@@ -331,12 +336,20 @@ uniform ivec4 uFx;
 uniform sampler2D uCMap;uniform vec4 uCMapL,uCMapS;
 /* shaft table (unit 7): mean of the cloud map along a line from the camera, by direction (x) and length (y, log); see raySun */
 uniform sampler2D uCRay;
+/* v17 bounce-light map (unit 6): 4 nested layers of 1.2, 4.8, 19 and 77 km. Slices 0-3: rgb = sunlight returned by the land
+   around (per unit of sun colour), a = share of the sky that is visible; 4-7: xy = lean of that sky, zw = lean of that light;
+   8-11: rgb = sunlit ground colour, a = height below which the sun is blocked. uGiW = fade-in (0 = no map) */
+uniform sampler2DArray uGi;uniform vec4 uGiL[4];uniform float uGiW;uniform vec4 uGiO[16];uniform vec4 uGiB;
 /* v17: the previous live frame (uPrev, alpha = hit distance) and its camera, for screen-space reflections; uHistOn = 1 only in live frames with a valid history */
 uniform int uHistOn;uniform vec2 uHistRes;uniform vec3 uPrevPos;uniform mat3 uPrevMat;uniform float uPrevTf;
 uniform vec2 uConv;      // v12 adaptive sampling: (noise threshold, exposure); x = 0 turns it off
 uniform vec2 uTileOff;   // v11: pixel offset of this tile inside the full output image (0 for the viewport)
 uniform vec3 uSub;       // v13 live checkerboard: (stride, phase x, phase y); stride 1 = every pixel
+#ifdef GIGATHER
+layout(location=0) out vec4 fragColor;layout(location=1) out vec4 fragColor2;
+#else
 out vec4 fragColor;
+#endif
 // v7: live frames and refining samples run as two separate programs with the quality fixed at compile time,
 // so the compiler drops every branch the other mode needs (fewer registers, better GPU occupancy).
 #if defined(LIVE)
@@ -348,7 +361,7 @@ out vec4 fragColor;
 #endif
 /* v17: which parts of this file a program needs. Bakes carry no objects, helpers no shading: less to compile on a first visit.
    BAKED = the height cache is known to be there, so the fractal terrain drops out of every march (P_LIVEB, P_SCENEB, P_PREB) */
-#if defined(BAKE)||defined(SHADOW)||defined(CLOUDMAP)
+#if defined(BAKE)||defined(SHADOW)||defined(CLOUDMAP)||defined(GIRAD)||defined(GIGATHER)
 #define NOGEOM
 #endif
 #if defined(NOGEOM)||defined(PICK)||defined(PREPASS)
@@ -397,7 +410,7 @@ float fbm3(vec3 p){float a=0.,b=0.5;for(int i=ZERO;i<4;i++){a+=b*noise3(p);p=p*2
 #endif
 float fbm2(vec2 p,int o){float a=0.,b=0.5;for(int i=ZERO;i<o;i++){a+=b*noised(p).x;p=M2*p*2.02;b*=0.5;}return a;}
 
-#if !defined(SHADOW)&&!defined(CLOUDMAP)
+#if !defined(NOGEOM)||defined(BAKE)
 /* ---------- terrain: fractal height function (fBm with derivative erosion) ---------- */
 // also returns the gradient of the fBm (approximate: the erosion denominator is treated as constant),
 // which steers the gully filter below
@@ -574,11 +587,23 @@ vec3 mapNormal(vec3 p,float t,int oct){float e=0.0006*t+0.01;vec3 n=vec3(0);
 // 3 height samples (forward differences) instead of 4: a quarter less work for the costliest normal.
 // v16: h0 = the height at x the caller already has; on the cached path it is reused as the centre sample (2 fetches, not 3)
 vec3 terrNormal(vec2 x,float t,int oct,bool useB,float h0){float e=useB?0.0015*t+0.7:0.0008*t+0.03;float hs[3];hs[0]=h0;
-  for(int i=useB?ZERO+1:ZERO;i<3;i++){vec2 o=i==0?vec2(0):i==1?vec2(e,0):vec2(0,e);if(useB)hs[i]=bakedH(x+o);else hs[i]=terrainH(x+o,oct);}
+  for(int i=useB?ZERO+1:ZERO;i<3;i++){vec2 o=i==0?vec2(0):i==1?vec2(e,0):vec2(0,e);
+#if defined(BAKED)&&defined(LIVE)
+    hs[i]=bakedH(x+o);
+#else
+    if(useB)hs[i]=bakedH(x+o);else hs[i]=terrainH(x+o,oct);
+#endif
+  }
   return normalize(vec3(hs[0]-hs[1],e,hs[0]-hs[2]));}
 // fine: full procedural detail (refining primary rays); otherwise the cached heights are enough
 vec3 calcNormal(vec3 p,float t,int id,int oct,bool fine){
-  if(id==0){float h;if(BAKE_ON)h=bakedH(p.xz);else h=terrainH(p.xz,lodOct(t));if(abs(p.y-h)<0.003*t+0.15)return terrNormal(p.xz,t,oct,BAKE_ON&&!fine,h);}
+  if(id==0){float h;
+#ifdef BAKED
+    h=bakedH(p.xz);
+#else
+    if(BAKE_ON)h=bakedH(p.xz);else h=terrainH(p.xz,lodOct(t));
+#endif
+    if(abs(p.y-h)<0.003*t+0.15)return terrNormal(p.xz,t,oct,BAKE_ON&&!fine,h);}
   return mapNormal(p,t,lodOct(t));
 }
 /* ---------- v17 object shadows ----------
@@ -700,7 +725,7 @@ float cloudDens(vec3 p,int o){
 #endif
 float cloudSl(){return 0.016*(0.6+0.8*uCloudDark);}   // extinction per metre at full density
 #define CM_LOD 10.
-#ifndef NOSHADE
+#if !defined(NOSHADE)||defined(GIRAD)
 /* v17: how much sunlight reaches p through the clouds, from the baked map: points on one sun ray share one texel, so the
    lookup is exact for any height below the clouds (mountains included). lod > 0 = average over a wider area. Near the
    window's edge the same single fetch slides up the mip chain into the average cloudiness, so the map has no border. */
@@ -710,6 +735,8 @@ float cloudT(vec3 p,float lod){
   float up=clamp((p.y-uCloudHeight)/(uCloudVol==1?uCloudThick:30.),0.,1.);   /* peaks inside the layer come out into the sun */
   return mix(1.,T,uCMapS.z*(1.-up));
 }
+#endif
+#ifndef NOSHADE
 /* v17: how sunny the air is, on average, along the first s metres of a camera ray below the clouds. In the sun-projected map
    every camera ray is a straight line that starts at the same point, so all those averages fit in one small table made
    once per camera position (x: the average, y: the same as shaft contrast): light shafts cost one fetch, have no noise, and look the same moving and still. */
@@ -817,6 +844,8 @@ vec4 fogParams(vec3 ro,vec3 rd,float t,bool hq){
 /* v17 surfaces: rough = GGX alpha (0 mirror, ~0.2 satin, ~0.9 dusty), f0 = reflectance facing the viewer,
    metal = share of the light that never becomes diffuse colour (1 for metals and for glass). */
 struct Mat{vec3 alb;float metal;float rough;vec3 emit;vec3 f0;int kind;};
+#endif
+#if !defined(NOSHADE)||defined(GIRAD)
 // v16 looks: broad concavity of the ground from the height cache. The height in two coarse cache layers (texels of
 // ~9-75 m, bilinear = a smoothed surface) minus the true height: > 0 in hollows, gullies and valley floors, < 0 on
 // ridges and spurs. Two texture fetches; drives damp/dry ground, scree and where snow lies. 0 without the cache.
@@ -894,6 +923,8 @@ vec3 terrainAlbedo(vec3 p,vec3 n,out float spec){
   #undef FADE
   return col;
 }
+#endif
+#ifndef NOSHADE
 Mat getMat(int id,vec3 p,vec3 n){
   Mat m;m.metal=0.;m.rough=0.85;m.emit=vec3(0);m.f0=vec3(0.04);m.kind=-1;
   if(id<=0){float g;m.alb=terrainAlbedo(p,n,g);m.f0=vec3(0.035);m.rough=mix(0.9,0.25,g);
@@ -922,6 +953,8 @@ float terrSun(vec3 p,vec3 n,int id,float tcam){
   /* above the ground (objects): against the blocking height, softer the higher the shadow stands over the land */
   float w=0.4+0.002*tcam+min(4.*max(ss.x-bakedH(p.xz),0.),600.)/uShadSun.w;return clamp(1.+(p.y-ss.x)/w,0.,1.);
 }
+#endif
+#if !defined(NOSHADE)||defined(GIRAD)
 /* ===== v17 seam: how much sun the clouds let through at p, toward L (owner: clouds) ===== */
 float cloudSun(vec3 p,vec3 L){
   if(uCMapL.w>0.5)return cloudT(p,0.);   // v17: one fetch (the map is baked with the sun disc's blur, so L's jitter is not needed)
@@ -932,10 +965,64 @@ float cloudSun(vec3 p,vec3 L){
   if(uCloudCover<=0.01||p.y>=uCloudHeight||L.y<=0.)return 1.;
   vec2 cxz=p.xz+L.xz*(uCloudHeight-p.y)/max(L.y,0.08);return 1.-0.8*cloudCov(cloudRaw(cxz,3));
 }
+#endif
+#if !defined(NOSHADE)||defined(GIGATHER)
 /* ===== v17 seam: ambient + bounce light arriving at p, before albedo (owner: bounce light) ===== */
+vec4 giL(int k){return k<2?(k<1?uGiL[0]:uGiL[1]):(k<3?uGiL[2]:uGiL[3]);}
+int giPick(vec2 x,int k,out vec4 L,out float m){
+  for(int i=ZERO;i<4;i++){L=giL(k);vec2 q=abs(x-L.xy)*2./L.z;m=max(q.x,q.y);if(m<0.98||k>2)break;k++;}
+  return k;}
+#endif
+#ifndef NOSHADE
+/* colour bleeding: each nearby object as a glowing sphere (form factor (R/d)^2, dimmed as it sinks below the surface's
+   horizon). Its glow = colour x how much of the side facing p the sun reaches, plus some sky; lava glows by itself */
+/* gl: the map layer p lies in (centre, size) and gk its number; the objects that matter are close by, so it serves them too */
+vec3 objBleed(vec3 p,vec3 n,int id,vec3 amb,vec4 gl,int gk){
+  vec3 g=vec3(0);vec3 bq=p-uGiB.xyz;if(dot(bq,bq)>uGiB.w*uGiB.w)return g;
+  float S=-1e5;if(uGiW>0.)S=textureLod(uGi,vec3((p.xz-gl.xy)/gl.z+0.5,float(gk+8)),0.).a;   /* height the sun is blocked up to here: close enough to serve the objects near p */
+  for(int i=ZERO;i<uObjCount;i++){vec4 O=uGiO[i];if(i==id-1||O.w==0.)continue;
+    vec3 v=uObjA[i].xyz-p;float d2=dot(v,v);bool em=O.w<0.;float R=abs(O.w),lim=(em?196.:36.)*R*R;if(d2>lim)continue;
+    float s=R/sqrt(max(d2,R*R));vec3 w=v*inversesqrt(max(d2,1e-4));
+    float c=clamp((dot(n,w)+0.6*s)/(1.+0.6*s),0.,1.);float win=1.-d2/lim;float ff=s*s*c*win*win;
+    if(em){g+=O.rgb*ff;continue;}
+    float f=0.5-0.5*dot(w,uSunDir);float su=clamp(1.+(uObjA[i].y+R*0.5-S)/(R*1.5),0.,1.);
+    g+=O.rgb*(uSunCol*(f*f*su)*1.4+amb*0.5)*ff;}
+  /* in full sun a physical bleed drowns: lift it there so it still reads */
+  if(id==0&&uGiW>0.&&g.x+g.y+g.z>0.002)
+    g*=1.+3.*uGiW*(1.-smoothstep(1.,8.,S-p.y))*smoothstep(0.,0.5,dot(n,uSunDir));
+  return g;}
 vec3 indirect(vec3 p,vec3 n,int id,float ao,bool hq){
-  float bou=clamp(dot(n,normalize(vec3(-uSunDir.x,0.,-uSunDir.z)+1e-4)),0.,1.);
-  return ambient()*(0.5+0.5*n.y)*ao*0.95+uSunCol*0.06*bou*ao+uHorizon*0.04*ao;
+  vec3 amb=ambient();float bou=clamp(dot(n,normalize(vec3(-uSunDir.x,0.,-uSunDir.z)+1e-4)),0.,1.);
+  if(uFx.z==0)return amb*(0.5+0.5*n.y)*ao*0.95+uSunCol*0.06*bou*ao+uHorizon*0.04*ao;
+  /* without the map: open sky, and a little sunlight returned from the side away from the sun */
+  vec4 A=vec4(vec3(0.035)*(0.4+bou),0.76),D=vec4(0),G=vec4(uCLow*max(uSunDir.y,0.),0.);
+  vec4 gl=vec4(0,0,1,0);int gk=0;
+  if(uGiW>0.){vec4 L;float m;int k=giPick(p.xz,0,L,m);gl=L;gk=k;vec3 u=vec3((p.xz-L.xy)/L.z+0.5,float(k));
+    vec4 a=textureLod(uGi,u,0.),d=textureLod(uGi,u+vec3(0,0,4),0.),g=G;if(id>0)g=textureLod(uGi,u+vec3(0,0,8),0.);
+    if(m>0.8&&k<3){L=giL(k+1);u=vec3((p.xz-L.xy)/L.z+0.5,float(k+1));float w=smoothstep(0.8,0.97,m);
+      a=mix(a,textureLod(uGi,u,0.),w);d=mix(d,textureLod(uGi,u+vec3(0,0,4),0.),w);if(id>0)g=mix(g,textureLod(uGi,u+vec3(0,0,8),0.),w);}
+    a.rgb*=max(0.5+dot(n.xz,d.zw),0.)*7.;a.rgb=max(mix(vec3(dot(a.rgb,vec3(0.3,0.5,0.2))),a.rgb,1.3),0.);
+    A=mix(A,a,uGiW);D=d*uGiW;G=mix(G,g,uGiW);}
+  float V=A.a;
+  /* sky: first-order harmonics of the visible sky; hollows lose the pale horizon first, so what is left is the zenith's blue */
+  float f=max(V*(0.5+n.y*(1.-0.5*V)+2.*dot(n.xz,D.xy)),0.);f*=mix(1.,V,0.95);
+  vec3 skyc=mix(uHorizon,uZenith,clamp(0.44+0.16*n.y+0.6*(1.-V),0.,0.75))*0.93+0.01;
+  skyc=mix(vec3(dot(skyc,vec3(0.3,0.5,0.2))),skyc,0.78);   /* pale rock takes on every bit of blue: keep shade cool, not violet */
+  vec2 sh=normalize(uSunDir.xz+vec2(1e-4));float side=0.5+0.5*dot(n.xz,sh);
+  skyc+=uSunCol*(id==0?0.065:0.4*0.065)*side*(1.-0.6*n.y);
+  /* what isn't sky is land: its own colour under the same sky, plus the sunlight it returns */
+  vec3 land=mix(uCLow,uCRock2,0.4);
+  float lift=1.22+(id==0?1.2:0.)*(1.-smoothstep(0.12,0.42,uSunDir.y));   /* land only, so shadows on objects keep their bite; low sun: long blue shade, brighter against the weak sun (the eye adapts to it) */
+  vec3 e=skyc*f*lift+land*amb*(clamp(1.-f,0.,1.)*0.7*V)+A.rgb*uSunCol*(id==0?1.:0.5);
+  if(id>0){float dn=0.5-0.5*n.y;   /* objects: undersides see the ground below, shaded by the object itself away from the sun */
+    e+=G.rgb*uSunCol*(dn*(0.25+0.75*smoothstep(-0.7,0.5,dot(n.xz,sh)))*1.1);}
+  e*=ao;
+#ifdef LIVE
+  /* moving frames shade far land with smoothed normals, which catch more light than the finished picture's rough ones: even it out */
+  if(id==0)e*=1.-0.14*smoothstep(60.,400.,distance(p,uCamPos));
+#endif
+  if(uObjCount>0)e+=objBleed(p,n,id,amb,gl,gk)*mix(1.,ao,0.5);
+  return e;
 }
 /* ===== v17 seam: specular highlight of a light (owner: reflections) ===== */
 /* GGX with Schlick Fresnel and Hammon's fit of the height-correlated Smith term (GDC 2017). The light is a disc of
@@ -1324,6 +1411,40 @@ void main(){ZERO=min(uFrame,0);vec2 uv=gl_FragCoord.xy/uRes;
   fragColor=vec4(T);
 #endif
 }
+#elif defined(GIRAD)
+/* v17 bounce light, step 1: the sunlight each spot of ground sends back (colour x N.L x sun visibility), for the gather below.
+   Walks toward the sun itself, so it needs no shadow map and can follow the sun while it is dragged. */
+int giHk(vec2 x,float u){vec4 L;float m;int k=bakePick(x,L,m);return max(k,min(int(floor(log2(max(u*0.1,1.)))),7));}   /* height layer whose texel suits a sample u metres away */
+float giH(vec2 x,float u){int k=giHk(x,u);vec4 L=bakeL(k);float h=textureLod(uBake,vec3((x-L.xy)/L.z+0.5,float(k)),0.).r;return uWaterOn==1?max(h,uWaterLevel):h;}
+void main(){ZERO=min(uFrame,0);vec2 x=uBakeDst.xy+(gl_FragCoord.xy/uRes-0.5)*uBakeDst.z;float c=uBakeDst.z/uRes.x;
+  float h=bakedH(x);vec3 n=normalize(vec3(bakedH(x-vec2(c,0))-bakedH(x+vec2(c,0)),2.*c,bakedH(x-vec2(0,c))-bakedH(x+vec2(0,c))));
+  vec3 L=uSunDir;float cth=max(length(L.xz),1e-3);vec2 d=L.xz/cth;float tn=max(L.y,0.005)/cth;
+  float S=h,am=1.,u=c*1.5;
+  for(int i=ZERO;i<28;i++){if(uMaxH-u*tn<=S||u>6000.)break;float hb=giH(x+d*u,u);S=max(S,hb-u*tn);am=min(am,(h+c*0.3+u*tn-hb)/u);u*=1.28;}
+  float vis=smoothstep(-0.02,0.06,am);float sp;vec3 alb;
+  if(uWaterOn==1&&h<uWaterLevel){alb=uWaterCol*0.35+0.03;n=vec3(0,1,0);}else alb=terrainAlbedo(vec3(x.x,h,x.y),n,sp);
+  if(uFx.y==1)vis*=cloudSun(vec3(x.x,h,x.y),L);
+  fragColor=vec4(alb*max(dot(n,L),0.)*vis,S);}
+#elif defined(GIGATHER)
+/* v17 bounce light, step 2: 8 directions around each spot. Walking outward, every step that rises above the horizon so far
+   uncovers a stretch of land: its light (step 1) times the solid angle it fills is added; what stays open is sky.
+   Far steps read coarser layers (their texels grow with the step), so 10 steps reach 1.5-90 km without aliasing. */
+int giHk(vec2 x,float u){vec4 L;float m;int k=bakePick(x,L,m);return max(k,min(int(floor(log2(max(u*0.1,1.)))),7));}
+float giH(vec2 x,float u){int k=giHk(x,u);vec4 L=bakeL(k);float h=textureLod(uBake,vec3((x-L.xy)/L.z+0.5,float(k)),0.).r;return uWaterOn==1?max(h,uWaterLevel):h;}
+void main(){ZERO=min(uFrame,0);vec2 x=uBakeDst.xy+(gl_FragCoord.xy/uRes-0.5)*uBakeDst.z;float c=uBakeDst.z/uRes.x;
+  float h=giH(x,0.);vec2 g=vec2(giH(x+vec2(c,0),0.)-giH(x-vec2(c,0),0.),giH(x+vec2(0,c),0.)-giH(x-vec2(0,c),0.))/(2.*c);
+  float V=0.;vec2 sm=vec2(0),bm=vec2(0);vec3 B=vec3(0);float gr=pow(max(1500./c,24.),1./9.);
+  for(int j=ZERO;j<8;j++){float an=(float(j)+0.5)*0.7853982;vec2 d=vec2(cos(an),sin(an));
+    float tl=dot(g,d);float s=tl/sqrt(1.+tl*tl);float u=c*1.5;   /* s = sine of the horizon so far: starts at the ground's own slope */
+    for(int i=ZERO;i<10;i++){vec2 q=x+d*u;float dh=giH(q,u)-h;float e=dh/sqrt(dh*dh+u*u);
+      if(e>s){vec4 L;float m;int k=giPick(q,int(clamp(log2(max(u*0.12/c,1.))*0.5+uBakeDst.w,0.,3.)),L,m);
+        vec3 r=textureLod(uGi,vec3((q-L.xy)/L.z+0.5,float(k)),0.).rgb;float da=e-s;
+        B+=r*da;bm+=d*(da*sqrt(max(1.-e*e,0.))*dot(r,vec3(0.3,0.5,0.2)));s=e;}
+      u*=gr;}
+    V+=1.-s;sm+=d*0.5*(1.5708-asin(clamp(s,-1.,1.))-s*sqrt(max(1.-s*s,0.)));}
+  V/=8.;sm/=8.;B/=8.;bm/=8.;
+  /* leans: dot(n, lean) is added to 0.5 at run time (first-order harmonics: irradiance = flux x (0.5 + n.mean direction)) */
+  fragColor=vec4(B,V);fragColor2=vec4(sm/max(V,0.05),bm/max(dot(B,vec3(0.3,0.5,0.2)),1e-4));}
 #elif defined(PREPASS)
 // Cone-marched depth prepass (Aaltonen, Claybook, GDC 2018). One texel = one uPreCell x uPreCell block of
 // render pixels. We march a cone that covers the whole block and stop as soon as it touches anything, so the
@@ -1526,8 +1647,14 @@ function settle(P){
   console.warn(P.what+' unavailable',log)}
 const ok=P=>P.st===2,off=P=>P.st<0;
 function need(P){if(P.st===0)build(P);while(P.st===1)settle(P);return P.st===2}   // now, whatever it takes
-function can(P){if(P.st!==2)return false;if(!P.used){if(firstK===frameK)return false;firstK=frameK;P.used=true}return true}   // usable in this frame?
-function pollPrograms(){for(const P of P_ALL)if(P.st===1){if(extPar&&!gl.getProgramParameter(P.prog,extPar.COMPLETION_STATUS_KHR))continue;settle(P);if(!extPar)break}}
+// While programs arrive, asking the driver anything that needs an answer would wait for the pipelines it is building. A fence
+// tells (without waiting) when it has caught up; verdicts and first draws are held until then, so the page never blocks.
+let catchup=null;
+function caughtUp(){if(catchup){if(gl.getSyncParameter(catchup,gl.SYNC_STATUS)!==gl.SIGNALED&&frameK-firstK<600)return false;gl.deleteSync(catchup);catchup=null}return true}
+function markGpu(){if(!catchup&&(firstK===frameK||P_ALL.some(P=>P.st===1))){catchup=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);gl.flush()}}
+function can(P){if(P.st!==2)return false;if(!P.used){if(firstK===frameK||!caughtUp())return false;firstK=frameK;P.used=true}return true}   // usable in this frame?
+function pollPrograms(){if(P_ALL.some(P=>P.st===1)&&caughtUp())for(const P of P_ALL)if(P.st===1){if(extPar&&!gl.getProgramParameter(P.prog,extPar.COMPLETION_STATUS_KHR))continue;settle(P);if(!extPar)break}
+  startBuilds()}
 const sceneSrc=d=>'#version 300 es\n'+d.split(' ').map(k=>'#define '+k.replace('=',' ')+'\n').join('')+FS_SCENE,noF={off:!extF};
 // Refining samples and live (moving) frames are separate programs with the quality fixed at compile time. Each comes twice: ...B for
 // when the height cache is valid (nearly always; half the code) and a general one that can also march the fractal directly
@@ -1542,10 +1669,19 @@ const P_BAKE=prog('terrain cache',[sceneSrc('BAKE LITE')],noF),
   P_SCENEB=prog('full renderer',[sceneSrc('REFINE BAKED'),sceneSrc('REFINE LITE BAKED')],{...noF,onUse:isLite}),
   P_SCENE=prog('full renderer',[sceneSrc('REFINE'),sceneSrc('REFINE LITE')],{vital:true,onUse:isLite}),
   P_CMAP=[0,1,2].map(i=>prog('cloud shadow map',[sceneSrc('CLOUDMAP='+i+' LITE')],noF)),
+  /* bounce light: sunlit ground -> gather over the land -> cross-fade into the map in use */
+  P_GIR=prog('bounce light',[sceneSrc('GIRAD LITE BAKED')],noF),P_GIG=prog('bounce light',[sceneSrc('GIGATHER LITE BAKED')],noF),
+  P_GIF=prog('bounce light',[`#version 300 es
+precision highp float;precision highp sampler2DArray;uniform sampler2DArray uA,uR;uniform int uK;
+layout(location=0) out vec4 a;layout(location=1) out vec4 b;layout(location=2) out vec4 c;
+void main(){ivec2 p=ivec2(gl_FragCoord.xy);a=texelFetch(uA,ivec3(p,uK),0);b=texelFetch(uA,ivec3(p,uK+4),0);c=texelFetch(uR,ivec3(p,uK),0);}`],{...noF,small:true}),
   P_REPRO=prog('reprojection',[FS_REPRO],{...noF,small:true}),P_RCAS=prog('sharpening',[FS_RCAS],{small:true}),
   P_PICK=prog('GPU picking',[sceneSrc('PICK LITE')],noF),P_POST=prog('tiled render',[FS_POST],{...noF,small:true});
-const P_MAIN=[P_BAKE,extF?P_LIVEB:P_LIVE,P_DISP,P_SHAD,P_PREB,extF?P_SCENEB:P_SCENE,...P_CMAP,P_REPRO,P_RCAS,P_PICK,P_POST],P_LATE=[P_LIVE,P_PRE,P_SCENE],P_ALL=[...new Set([...P_MAIN,...P_LATE])];
-P_MAIN.forEach(build);
+const P_MAIN=[P_BAKE,extF?P_LIVEB:P_LIVE,P_DISP,P_SHAD,P_PREB,extF?P_SCENEB:P_SCENE,...P_CMAP,P_REPRO,P_RCAS,P_GIR,P_GIG,P_GIF,P_PICK,P_POST],P_LATE=[P_LIVE,P_PRE,P_SCENE],P_ALL=[...new Set([...P_MAIN,...P_LATE])];
+// a few at a time, first things first, so the ones the picture waits for don't share the processor with the rest
+const PAR=extPar?clamp((navigator.hardwareConcurrency||4)>>1,2,4):1;
+function startBuilds(){let n=0;for(const P of P_ALL)if(P.st===1)n++;for(const P of P_MAIN){if(n>=PAR)break;if(P.st===0){build(P);n++}}}
+startBuilds();
 const boot={pic:false,main:()=>P_MAIN.every(P=>P.st===2||P.st<0),frac:()=>P_MAIN.filter(P=>P.st===2||P.st<0).length/P_MAIN.length};   // pic: a picture is on screen
 const bakeWanted=()=>!off(P_BAKE)&&S.render.bake!==false,bakeOn=o=>!!(bakeOK&&!(o&&o.noBake)&&S.render.bake!==false);
 const pickProg=(B,G,baked)=>baked&&!off(B)?B:G,sceneProg=(q,baked)=>q?pickProg(P_SCENEB,P_SCENE,baked):pickProg(P_LIVEB,P_LIVE,baked);
@@ -1600,6 +1736,14 @@ if(extF){cmTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,cmTex);gl.texStor
   cmFb=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,cmFb);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,cmTex,0);
   cmRay=makeTarget(384,32,[gl.RG16F,gl.RG,gl.HALF_FLOAT]);gl.bindTexture(gl.TEXTURE_2D,cmRay.t);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);
   cmRaw=[0,1].map(()=>makeTarget(CN,CN,[gl.R16F,gl.RED,gl.HALF_FLOAT]))}
+/* v17 bounce-light map: 4 layers of 256^2 (every second cache layer: 1.2, 4.8, 19, 77 km), 3 slices each (see uGi in the shader).
+   giTex is what the picture uses; giNew/giRad are where the next one is built, then it is faded in */
+const GN=256,GF=8,GIS=2;let giTex=null,giNew=null,giRad=null,giFb=null,giGFb=null,giRFb=null;
+const giCurL=new Float32Array(16),giNewL=new Float32Array(16),gi={ok:false,w:0,key:'',tasks:[],hm:0,run:'',any:-1};
+if(extF){const mk=n=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D_ARRAY,t);gl.texStorage3D(gl.TEXTURE_2D_ARRAY,1,gl.RGBA16F,GN,GN,n);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);return t};
+  giTex=mk(12);giNew=mk(8);giRad=mk(4);giRFb=gl.createFramebuffer();giGFb=gl.createFramebuffer();giFb=gl.createFramebuffer()}
 
 /* heightmap painted layer */
 const HM=512,HMS=2400;let hmap=new Float32Array(HM*HM);let hmapMax=0;
@@ -1771,7 +1915,13 @@ function objBound(type,[x,y,z]){const g=Math.cbrt(x*y*z),h=Math.sqrt(x*z);
     for(let j=0;j<3;j++){const a=j*2.094+.6;R=Math.max(R,ell([x*.48,y*.3,x*.48],.135*x,[Math.cos(a)*x*.5,y*(.12+.1*j),Math.sin(a)*x*.5]))}return [R,.68*x]}
   if(type==='rock')return [ell([x,y,z],.356*x),Math.min(g,h)];   // .356 x = the most its noise can add
   return [Math.max(x,y,z),Math.min(g,h)]}
-let PK=null;function repack(){PK=packObjects()}
+/* v17 colour bleeding: what each object sends out, as a sphere: rgb = average colour (lava: its glow), w = radius (< 0 lava, 0 none) */
+const GIMAT=[.75,.75,.35,.35,1,1,3.5,0,.8,.55];
+function giObjects(P){const O=P.giO=new Float32Array(64);let c=[0,0,0],n=0,r=0;const L=[];
+  P.objs.slice(0,16).forEach((o,i)=>{const k=GIMAT[o.mat]??.8;if(o.mode===1||!k)return;const R=Math.cbrt(o.size[0]*o.size[1]*o.size[2])*(o.type==='tree'?.6:o.type==='cube'?1.15:o.type==='torus'||o.type==='pyramid'?.7:.95);
+    O.set([...hex2lin(o.color).map(v=>v*k),o.mat===6?-R:R],i*4);L.push([o.pos,R*(o.mat===6?14:6)]);c=add(c,o.pos);n++});
+  if(n)c=mul(c,1/n);for(const [p,q] of L)r=Math.max(r,len(sub(p,c))+q);P.giB=[c[0],c[1],c[2],r]}
+let PK=null;function repack(){PK=packObjects();giObjects(PK)}
 function shaderIndexOf(uid){return PK.objs.findIndex(o=>o.uid===uid)}
 
 function setUniforms(p,o){
@@ -1804,6 +1954,9 @@ function setUniforms(p,o){
   const useCM=!!(cm.ok&&!o.noBake&&S.render.cloudShadows!==false);gl.activeTexture(gl.TEXTURE5);gl.bindTexture(gl.TEXTURE_2D,o.cmRaw?o.cmRaw.t:useCM?cmTex:dummyTex);
   gl.uniform1i(U(p,'uCMap'),5);gl.activeTexture(gl.TEXTURE7);gl.bindTexture(gl.TEXTURE_2D,useCM&&!o.cmBake?cmRay.t:dummyTex);gl.uniform1i(U(p,'uCRay'),7);
   {const cs=cloudSlant();gl.uniform4f(U(p,'uCMapL'),cm.L[0],cm.L[1],1/cm.L[2],useCM?1:0);gl.uniform4f(U(p,'uCMapS'),cs[0],cs[1],smooth(0,.03,L.dir[1]),cm.L[2]/CN)}
+  /* v17 bounce light on unit 6 (o.gi: a pass of its own upkeep chooses what it reads) */
+  {const g=o.gi,w=g?0:(gi.ok&&useBake&&S.render.bounce!==false?gi.w:0),t=g?g.tex:w>0?giTex:null;gl.activeTexture(gl.TEXTURE6);gl.bindTexture(gl.TEXTURE_2D_ARRAY,t||dummyArr);
+   gl.uniform1i(U(p,'uGi'),6);gl.uniform1f(U(p,'uGiW'),w);gl.uniform4fv(U(p,'uGiL'),g?giNewL:giCurL);gl.uniform4fv(U(p,'uGiO'),PK.giO);gl.uniform4fv(U(p,'uGiB'),PK.giB)}
   gl.uniform1i(U(p,'uPreOn'),usePre?1:0);gl.uniform1f(U(p,'uPreCell'),o.preCell||PC);gl.uniform1i(U(p,'uSample'),o.sample|0);
   gl.activeTexture(gl.TEXTURE0);
   gl.uniform4fv(U(p,'uMtn'),PK.M);gl.uniform1i(U(p,'uMtnCount'),PK.nMt);gl.uniform1f(U(p,'uMaxH'),PK.maxH);
@@ -1844,7 +1997,7 @@ function bakeLevel(k,cx,cz){const E=BE0*2**k,oct=bakeOct(k);
   bakeL.set([cx,cz,E,0],k*4);
   if(shadL[k].key){const s=shadL[k];s.next=null;if(shadowW(k)<1)shadowLevel(k,1-s.slot);shadowLevel(k,s.slot)}}   // the same keyframes over the new area
 // re-bake only the texels of each layer that cover the heightmap cells in hmDirty (scissored; same shader, same result)
-function patchBake(){const [i0,j0,i1,j1]=hmDirty;hmDirty=null;const T=S.terrain;shadGen++;
+function patchBake(){const [i0,j0,i1,j1]=hmDirty;hmDirty=null;gi.hm++;const T=S.terrain;shadGen++;
   const wx0=((i0-3)/HM-.5)*HMS,wx1=((i1+4)/HM-.5)*HMS,wz0=((j0-3)/HM-.5)*HMS,wz1=((j1+4)/HM-.5)*HMS;
   gl.bindFramebuffer(gl.FRAMEBUFFER,bakeFb);gl.useProgram(P_BAKE.prog);setUniforms(P_BAKE,{res:[BN,BN],noBake:true,frame:frameNo++});gl.enable(gl.SCISSOR_TEST);
   for(let k=0;k<BL;k++){const cx=bakeL[k*4],cz=bakeL[k*4+1],E=bakeL[k*4+2];
@@ -1953,6 +2106,45 @@ function updateCloudMap(){
   if(K.shafts>0&&(redo||rk!==cm.rayKey)){cm.rayKey=rk;
     gl.bindFramebuffer(gl.FRAMEBUFFER,cmRay.f);gl.viewport(0,0,cmRay.w,cmRay.h);gl.useProgram(P_CMAP[2].prog);setUniforms(P_CMAP[2],{res:[cmRay.w,cmRay.h],cmBake:true,frame:frameNo++});
     gl.uniform4f(U(P_CMAP[2],'uBakeDst'),o[0],o[1],0,2);gl.drawArrays(gl.TRIANGLES,0,3)}
+}
+/* ---------------- v17 bounce light upkeep ---------------- */
+// Small tasks, one per frame while the view moves (more when it is still): sunlit ground of each layer, then the gather in
+// GIS strips per layer, then the result is faded in over GF frames. A cycle always runs to its end; if the sun or the land
+// changed meanwhile another follows, so the light trails a sun drag softly. Travelling re-centres one layer at a time; texels
+// stay on the same world grid, so the swap is invisible.
+function giCentre(k){const j=k*2+1;return [snapC(j,S.cam.pos[0]),snapC(j,S.cam.pos[2]),BE0*2**j]}
+function giPass(P,fb,k,y0,y1,o){gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.viewport(0,0,GN,GN);gl.useProgram(P.prog);setUniforms(P,{res:[GN,GN],frame:frameNo++,noShad:true,...o});
+  gl.uniform4f(U(P,'uBakeDst'),giNewL[k*4],giNewL[k*4+1],giNewL[k*4+2],k);
+  gl.enable(gl.SCISSOR_TEST);gl.scissor(0,y0,GN,y1-y0);gl.drawArrays(gl.TRIANGLES,0,3);gl.disable(gl.SCISSOR_TEST)}
+function giSunlit(k){gl.bindFramebuffer(gl.FRAMEBUFFER,giRFb);gl.framebufferTextureLayer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,giRad,0,k);
+  /* the ground colour fades detail by its distance to the camera: a camera 10000 km up whose pixel is one texel gives texel-sized detail */
+  const far=1e7,cam={...S.cam,pos:[giNewL[k*4],far,giNewL[k*4+1]],fov:2*Math.atan(giNewL[k*4+2]*.5/far)/D2R};
+  giPass(P_GIR,giRFb,k,0,GN,{cam,gi:{tex:null}})}
+function giGather(k,j){gl.bindFramebuffer(gl.FRAMEBUFFER,giGFb);gl.framebufferTextureLayer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,giNew,0,k);gl.framebufferTextureLayer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT1,giNew,0,k+4);
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.COLOR_ATTACHMENT1]);giPass(P_GIG,giGFb,k,Math.floor(GN*j/GIS),Math.floor(GN*(j+1)/GIS),{gi:{tex:giRad}})}
+function giFade(k,a){gl.bindFramebuffer(gl.FRAMEBUFFER,giFb);for(let i=0;i<3;i++)gl.framebufferTextureLayer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0+i,giTex,0,k+4*i);
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.COLOR_ATTACHMENT1,gl.COLOR_ATTACHMENT2]);gl.viewport(0,0,GN,GN);const P=P_GIF;gl.useProgram(P.prog);
+  gl.activeTexture(gl.TEXTURE6);gl.bindTexture(gl.TEXTURE_2D_ARRAY,giNew);gl.uniform1i(U(P,'uA'),6);gl.activeTexture(gl.TEXTURE7);gl.bindTexture(gl.TEXTURE_2D_ARRAY,giRad);gl.uniform1i(U(P,'uR'),7);gl.uniform1i(U(P,'uK'),k);
+  const moved=giCurL[k*4]!==giNewL[k*4]||giCurL[k*4+1]!==giNewL[k*4+1]||!gi.ok;
+  if(a<1&&!moved){gl.enable(gl.BLEND);gl.blendColor(0,0,0,a);gl.blendFunc(gl.CONSTANT_ALPHA,gl.ONE_MINUS_CONSTANT_ALPHA)}
+  gl.drawArrays(gl.TRIANGLES,0,3);gl.disable(gl.BLEND);gl.activeTexture(gl.TEXTURE0);giCurL.set(giNewL.subarray(k*4,k*4+4),k*4)}
+function giKey(){const T=S.terrain,K=S.sky;return [bakeKey,bakeGen,gi.hm,derived().dir.map(v=>v.toFixed(3)),T.low,T.rock,T.rock2,T.snow,T.snowLine,T.grass,JSON.stringify(S.water),S.render.cloudShadows!==false?[K.cloudCover,K.cloudSize,K.cloudHeight,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudThick,cm.ok]:0].join('|')}
+const giOff=()=>off(P_GIR)||off(P_GIG)||off(P_GIF)||S.render.bounce===false||S.render.bake===false;
+const giReady=()=>giOff()||(gi.ok&&gi.w>=1&&!gi.tasks.length&&gi.any<0&&gi.key===giKey());
+function updateGi(now,moving){
+  if(giOff()){gi.w=0;return}
+  if(!bakeOK||booting||!ok(P_GIR)||!ok(P_GIG)||!ok(P_GIF))return;   // (the map in use stays while the land is being re-cached)
+  if(!gi.tasks.length){
+    const key=giKey(),full=key!==gi.key;let any=-1;
+    for(let k=0;k<4;k++){const E=giCurL[k*4+2]||1;if(!gi.ok||Math.max(Math.abs(S.cam.pos[0]-giCurL[k*4]),Math.abs(S.cam.pos[2]-giCurL[k*4+1]))>E*.125){any=k;if(full)giNewL.set([...giCentre(k),0],k*4);else break}}
+    gi.any=any;if(full){gi.run=key;for(let k=3;k>=0;k--)gi.tasks.push(()=>giSunlit(k));for(let k=0;k<4;k++)for(let j=0;j<GIS;j++)gi.tasks.push(Object.assign(()=>giGather(k,j),{P:P_GIG}));
+      if(gi.ok)for(let i=GF;i>0;i--)gi.tasks.push(()=>{for(let k=0;k<4;k++)giFade(k,1/i);markDirty()});
+      else gi.tasks.push(()=>{for(let k=0;k<4;k++)giFade(k,1);gi.ok=true});
+      gi.tasks.push(()=>{gi.key=gi.run;markDirty()})}
+    else if(any>=0){const k=any;giNewL.set([...giCentre(k),0],k*4);gi.tasks.push(()=>giSunlit(k));for(let j=0;j<GIS;j++)gi.tasks.push(Object.assign(()=>giGather(k,j),{P:P_GIG}));gi.tasks.push(()=>{giFade(k,1);markDirty()})}}
+  for(let n=!gi.ok?4:moving?1:2;n>0&&gi.tasks.length&&can(gi.tasks[0].P||P_GIR);n--)gi.tasks.shift()();
+  if(gi.ok&&gi.w<1){gi.w=Math.min(1,gi.w+.1);markDirty()}
+  else if(gi.ok&&!moving&&gi.tasks.length)markDirty();   // stay on moving frames until the light has settled, so a still isn't started twice
 }
 
 /* ---------------- GPU hydraulic + thermal erosion (Phase 3) ---------------- */
@@ -2153,6 +2345,8 @@ function gpuPoll(){if(!extT)return;const disj=gl.getParameter(extT.GPU_DISJOINT_
     else{const c=ms/I.strips*I.stripN/(I.rs*I.rs);gpuT.ref=gpuT.ref?lerp(gpuT.ref,c,.35):c}}}
 let spf=1,spfCeil=16,liveCeil=1,liveR=false;   // refining samples per frame (when one strip is the whole picture); fallback ceilings
 function refStrips(){const c=gpuT.ok&&gpuT.ref?gpuT.ref*refineScale*refineScale:estFullMs*refineScale*refineScale;return clamp(Math.ceil(c/STRIP_BUDGET),1,32)}
+// a map that is about to appear would start the picture over: let it in first
+const arriving=()=>P_CMAP.some(P=>ok(P)&&!P.used)&&!P_CMAP.some(off)||!giOff()&&(ok(P_GIR)&&!P_GIR.used&&ok(P_GIG)&&ok(P_GIF)||gi.tasks.length>0&&!gi.ok);
 function refineOK(){const P=sceneProg(1,bakeOn());if(P.st===0)build(P);return can(P)}
 const thumbReady=()=>{if(P_SCENE.st===0)build(P_SCENE);return can(P_SCENE)};
 // once the picture is finished and nothing is being touched: build what may be needed later, one program at a time, and give
@@ -2161,12 +2355,12 @@ let warmT=null;
 function idleBuild(now){if(now-lastChange<1500||!boot.main()||P_ALL.some(P=>P.st===1)||frameK-firstK<20)return;
   for(const P of P_LATE){if(P.st===0){build(P);return}if(ok(P)&&!P.used&&can(P)){if(!warmT)warmT=[makeTarget(1,1),extF?makeTarget(1,1,[gl.R32F,gl.RED,gl.FLOAT],gl.NEAREST):null];warmUp(P,warmT[P===P_PRE?1:0].f);return}}}
 function frame(now){
-  requestAnimationFrame(frame);
+  requestAnimationFrame(frame);markGpu();
   frameK++;pollPrograms();pollPick();gpuPoll();
   const dt=Math.min(.1,(now-lastT)/1000);lastT=now;
-  if(rj){updateBake(now);updateShadow(now);updateCloudMap();updateRender(now,dt);updateRing(false);return}   // v11: a high-res render owns the GPU until it is done
+  if(rj){updateBake(now);updateShadow(now);updateCloudMap();updateGi(now,true);updateRender(now,dt);updateRing(false);return}   // v11: a high-res render owns the GPU until it is done
   updateFly(dt);updateCamAnim(now);updateBrush(dt);updateErosion(now,dt);updateBake(now);updateShadow(now);updateCloudMap();
-  const moving=interacting||now-lastChange<150||flying();
+  const moving=interacting||now-lastChange<150||flying();updateGi(now,moving);
   if(ok(P_PICK)&&!P_PICK.used&&!booting&&boot.main()&&sceneProg(1,bakeOn()).used&&can(P_PICK))warmUp(P_PICK,pickT.f);
   const hide=exportPending;
   /* v17: the frames around a program's first draw are long for that reason alone; they must not steer resolution and pacing */
@@ -2207,7 +2401,7 @@ function frame(now){
     dispScale=[rw/W,rh/H];accN=0;strip=0;preValid=false;refineScale=Math.min(1,Math.max(scale*1.3,rw/W));   /* v16: never refine below the resolution the moving frame just showed (no blurry first still) */if(prevMoving)estFullMs=Math.max(8,ms*2.5/(fr*fr));
     dispDenoise=0;displayPass(acc[cur],null,W,H,dispScale[0],dispScale[1]);cur=1-cur;
     gpuEnd({kind:'live',scale:fr});boot.pic=true}
-  }else if(accN<refineTarget()){if(!wait&&!booting&&refineOK()){
+  }else if(accN<refineTarget()){if(!wait&&!booting&&!arriving()&&refineOK()){
     liveHist=null;   // the accumulation targets now hold refining samples, not a live frame
     // refine in place. A slow GPU renders a few horizontal strips per frame, so the interface never freezes;
     // v9: a fast one renders several whole samples per frame instead of idling.
@@ -3062,7 +3256,7 @@ function finishTile(x0,y0){const P=P_POST,J=rj;
 function updateRender(now,dt){
   const J=rj;if(J.state==='encode')return;
   if(J.state==='wait'){   // let the terrain cache and the shadow map settle first, so tiles match the viewport
-    const ready=(!bakeWanted()||bakeOK)&&shadowReady()&&(!cm.job||P_CMAP.some(off))&&boot.main();
+    const ready=(!bakeWanted()||bakeOK)&&shadowReady()&&(!cm.job||P_CMAP.some(off))&&giReady()&&boot.main();
     if(!ready&&now-J.tw<8000)return;J.state='run';J.t0=now}
   // pacing: a fence after each batch of samples. No new work goes out until the GPU has finished the last batch,
   // so it never runs ahead of the page (that is what made long stalls), and the batch size follows how long the
@@ -3190,7 +3384,7 @@ window.__mesa={bench,hm:{export:exportHeightmap,import:importHeightmap,decodePNG
   set:(path,v)=>{const ks=path.split('.');let o=S;while(ks.length>1)o=o[ks.shift()];o[ks[0]]=v;changed();return v},
   terrainH:(x,z,o)=>terrainH(x,z,o),runFilter,select,
   render:{start:(o={})=>{Object.assign(S.render.out,o);startRender();return outDims()},cancel:cancelRender,state:()=>rj?{state:rj.state,f:rj.f||0,ti:rj.ti,tiles:rj.tiles.length,k:rj.k}:null,last:()=>window.__mesaLast||null,dims:outDims,estimate:outEstimate,toHalf},
-  info:()=>({bakeAvailable:!off(P_BAKE),bakeOK,shadowMap:shadOK,bakeFloat32:!!extFL,acc32:acc[0]&&W*H<=5e6&&!!extFL,adaptive:S.render.adaptive!==false&&!!extF,prepassAvailable:!off(P_PREB),pickAsync:!off(P_PICK),lite:LITE,gpu:gpuName(),stripN,scale,refineScale,spf,gpuLive:gpuT.live,gpuRef:gpuT.ref,timer:!!extT&&!gpuT.off,repro:!off(P_REPRO)&&S.render.repro!==false})};
+  info:()=>({gi:giReady(),bakeAvailable:!off(P_BAKE),bakeOK,shadowMap:shadOK,bakeFloat32:!!extFL,acc32:acc[0]&&W*H<=5e6&&!!extFL,adaptive:S.render.adaptive!==false&&!!extF,prepassAvailable:!off(P_PREB),pickAsync:!off(P_PICK),lite:LITE,gpu:gpuName(),stripN,scale,refineScale,spf,gpuLive:gpuT.live,gpuRef:gpuT.ref,timer:!!extT&&!gpuT.off,repro:!off(P_REPRO)&&S.render.repro!==false})};
 }
 </script>
 </body>
