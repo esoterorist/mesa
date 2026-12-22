@@ -305,6 +305,10 @@ uniform int uSel;uniform vec4 uBrush;uniform vec2 uPickNDC;uniform int uIgnore;
 uniform sampler2D uPre;uniform int uPreOn;uniform float uPreCell;uniform int uSample;
 uniform sampler2DArray uBake;uniform vec4 uBakeL[8];uniform int uBakeOn;uniform vec4 uBakeDst;uniform int uBakeNext;
 uniform sampler2DArray uShad;uniform int uShadOn;uniform vec4 uShadSun;
+/* v17 lighting: feature switches, x = object (distance field) shadows, y = cloud shadows, z = bounce light, w = traced reflections in live frames */
+uniform ivec4 uFx;
+/* v17: the previous live frame (uPrev, alpha = hit distance) and its camera, for screen-space reflections; uHistOn = 1 only in live frames with a valid history */
+uniform int uHistOn;uniform vec2 uHistRes;uniform vec3 uPrevPos;uniform mat3 uPrevMat;uniform float uPrevTf;
 uniform vec2 uConv;      // v12 adaptive sampling: (noise threshold, exposure); x = 0 turns it off
 uniform vec2 uTileOff;   // v11: pixel offset of this tile inside the full output image (0 for the viewport)
 uniform vec3 uSub;       // v13 live checkerboard: (stride, phase x, phase y); stride 1 = every pixel
@@ -728,12 +732,34 @@ Mat getMat(int id,vec3 p,vec3 n){
   else{vec3 cq=floor(p/(sc*0.5));float ch=mod(cq.x+cq.y+cq.z,2.);m.alb=mix(col,vec3(0.85),ch);m.rough=0.4;m.spec=0.06;}
   return m;
 }
+/* ===== v17 seam: terrain sun visibility from the shadow cascades (owner: cascades) ===== */
+float terrSun(vec3 p,vec3 n,int id,float tcam){
+  vec2 ss=shadSample(p.xz);
+  if(id==0)return ss.y;
+  float w=0.6+0.004*tcam;return clamp(1.+(p.y-ss.x)/w,0.,1.);
+}
+/* ===== v17 seam: how much sun the clouds let through at p, toward L (owner: clouds) ===== */
+float cloudSun(vec3 p,vec3 L){
+  if(uCloudCover<=0.01||p.y>=uCloudHeight||L.y<=0.)return 1.;
+  vec2 cxz=p.xz+L.xz*(uCloudHeight-p.y)/max(L.y,0.08);return 1.-0.8*cloudCov(cloudRaw(cxz,3));
+}
+/* ===== v17 seam: ambient + bounce light arriving at p, before albedo (owner: bounce light) ===== */
+vec3 indirect(vec3 p,vec3 n,int id,float ao,bool hq){
+  float bou=clamp(dot(n,normalize(vec3(-uSunDir.x,0.,-uSunDir.z)+1e-4)),0.,1.);
+  return ambient()*(0.5+0.5*n.y)*ao*0.95+uSunCol*0.06*bou*ao+uHorizon*0.04*ao;
+}
+/* ===== v17 seam: specular highlight of a light (owner: reflections) ===== */
+vec3 specLight(Mat m,vec3 n,vec3 rd,vec3 L,vec3 rad,float dif,float sh){
+  vec3 hv=normalize(L-rd);float sp=pow(clamp(dot(n,hv),0.,1.),mix(6.,500.,1.-m.rough))*dif*sh;
+  float fre=m.spec+(1.-m.spec)*pow(1.-clamp(dot(n,-rd),0.,1.),5.);
+  return rad*sp*(m.metal>0.5?m.alb*2.:vec3(fre))*(1.-m.rough*0.8)*1.6;
+}
+/* ===== v17 seam: what a reflected ray sees in LIVE frames (one call site in render(); owner: reflections) ===== */
+vec3 liveRefl(vec3 ro,vec3 rd,float rough){return sky(rd,false);}
 vec3 surfBasic(vec3 p,vec3 n,vec3 rd,int id,float tcam,bool hq,int shSteps,out Mat m){
   m=getMat(id,p,n);
   float ao=calcAO(p,n,6.,hq?5:3);
-  vec3 skyA=ambient();
-  float bou=clamp(dot(n,normalize(vec3(-uSunDir.x,0.,-uSunDir.z)+1e-4)),0.,1.);
-  vec3 col=m.alb*(skyA*(0.5+0.5*n.y)*ao*0.95+uSunCol*0.06*bou*ao+uHorizon*0.04*ao)*(1.-m.metal);
+  vec3 col=m.alb*indirect(p,n,id,ao,hq)*(1.-m.metal);
   // direct light: the sun (li = -1), then up to 4 point lights. One loop, so softShadow is compiled once here.
   for(int li=ZERO-1;li<uLightCount;li++){
     vec3 L,rad;float tmax=4000.,k=hq?48.:10.;int st=shSteps;
@@ -752,17 +778,13 @@ vec3 surfBasic(vec3 p,vec3 n,vec3 rd,int id,float tcam,bool hq,int shSteps,out M
       // v10: terrain shadow from the shadow map: one lookup instead of a march. Ground points use the stored
       // soft visibility (the same soft edge refining gives, so moving frames now match the finished picture);
       // points above the ground (objects) test against the blocking height. Objects still cast shadows by a short march.
-      vec2 ss=shadSample(p.xz);
-      if(id==0)sh=ss.y;
-      else{float w=0.6+0.004*tcam;sh=clamp(1.+(p.y-ss.x)/w,0.,1.);}
+      sh=terrSun(p,n,id,tcam);
       gNoT=true;
-      if(uObjCount==0||sh<0.002)st=0;}
+      if(uObjCount==0||sh<0.002||uFx.x==0)st=0;}
     if(st>0)sh*=softShadow(p+n*(0.0015*tcam+0.25),L,k,st,tmax);gNoT=false;gMask=-1;
-    if(li<0&&uCloudCover>0.01&&p.y<uCloudHeight&&L.y>0.){vec2 cxz=p.xz+L.xz*(uCloudHeight-p.y)/max(L.y,0.08);sh*=1.-0.8*cloudCov(cloudRaw(cxz,3));}
+    if(li<0&&uFx.y==1)sh*=cloudSun(p,L);
     col+=m.alb*rad*dif*sh*(1.-m.metal);
-    vec3 hv=normalize(L-rd);float sp=pow(clamp(dot(n,hv),0.,1.),mix(6.,500.,1.-m.rough))*dif*sh;
-    float fre=m.spec+(1.-m.spec)*pow(1.-clamp(dot(n,-rd),0.,1.),5.);
-    col+=rad*sp*(m.metal>0.5?m.alb*2.:vec3(fre))*(1.-m.rough*0.8)*1.6;
+    col+=specLight(m,n,rd,L,rad,dif,sh);
   }
   col+=m.emit;
   return col;
@@ -790,7 +812,7 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
     bool hit=h.y>-0.5;float th=hit?h.x:1e9;
     float tw=1e9;if(uWaterOn==1&&rd.y<0.&&ro.y>uWaterLevel+0.01)tw=(uWaterLevel-ro.y)/rd.y;
     if(prim)gDepth=min(min(tw,th),1e5);
-    vec3 col;float tEnd;bool cont=false;vec3 nro=ro,nrd=rd,nthr=vec3(0);
+    vec3 col;float tEnd;bool cont=false;vec3 nro=ro,nrd=rd,nthr=vec3(0),rthr=vec3(0);float rrough=0.;   /* rthr: weight of the live-frame reflection */
     if(tw<th){
       tEnd=tw;vec3 pw=ro+rd*tw;vec3 nw=waterNormal(pw.xz,tw);
       float F=0.02+0.98*pow(1.-clamp(dot(nw,-rd),0.,1.),5.);
@@ -800,7 +822,7 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
         vec3 lit=alb*(ambient()*0.9+uSunCol*clamp(uSunDir.y,0.,1.)*0.9);vec3 ext=exp(-(th-tw)*uWaterAbs);under=lit*ext+deep*(1.-ext);}
       nrd=reflect(rd,nw);nrd.y=abs(nrd.y);nro=pw+vec3(0,0.05,0);
       col=under*(1.-F)+uSunCol*pow(clamp(dot(nrd,uSunDir),0.,1.),900.)*12.;
-      if(MAXB>1&&hq){nthr=vec3(F);cont=true;}else col+=sky(nrd,false)*F;   // live frames: sky-only reflection
+      if(MAXB>1&&hq){nthr=vec3(F);cont=true;}else rthr=vec3(F);
     }else if(hit){
       tEnd=th;int id=int(h.y);vec3 p=ro+rd*th;
       vec3 n=calcNormal(p,th,id,prim?(hq?fineOct(th):uTOct):max(uTOct-2,3),hqp);
@@ -819,9 +841,10 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
         else if(m.kind==7){float F=0.04+0.96*fre;col*=0.08;
           if(hq&&rnd()<F){nthr=vec3(1);}else{nrd=refract(rd,n,0.76);nro=p;nthr=m.alb*(hq?1.:1.-F);gIgnore=id-1;}}
         else nthr=vec3((0.04+0.96*fre)*0.7);
-        if(MAXB>1&&hq)cont=true;else col+=sky(rdir,false)*nthr;
+        if(MAXB>1&&hq)cont=true;else{rthr=nthr;rrough=m.rough;nrd=rdir;nro=p+n*(0.002*th+0.08);}
       }
     }else{tEnd=1e9;col=sky(rd,prim);}
+    if(rthr.x+rthr.y+rthr.z>0.)col+=rthr*liveRefl(nro,nrd,rrough);
     if(prim&&uLightCount>0)col+=lightGlow(ro,rd,tEnd);
     vec4 fg=fogParams(ro,rd,tEnd,hqp);
     vec4 cl=clouds(ro,rd,tEnd);
@@ -1153,7 +1176,7 @@ function defaultState(){return {
   water:{on:true,level:-30,color:'#1d4b5e',waves:1,clarity:.5},
   objects:[],
   cam:{pos:[0,80,260],yaw:0,pitch:-0.08,fov:55,aperture:0,focus:500},
-  render:{quality:1,exposure:1,prepass:true,denoise:true,bake:true,shadowMap:true,adaptive:true,repro:true,out:{size:'window',w:1920,h:1080,samples:64,fmt:'png'}},
+  render:{quality:1,exposure:1,prepass:true,denoise:true,bake:true,shadowMap:true,adaptive:true,repro:true,objShadows:true,cloudShadows:true,bounce:true,liveRefl:true,out:{size:'window',w:1920,h:1080,samples:64,fmt:'png'}},
   brush:{mode:'off',radius:60,strength:.5},
   erode:{amount:'medium',rain:1,carve:1,crumble:.3},
   dots:{cams:[null,null,null,null,null,null],moods:[null,null,null,null,null,null]},
@@ -1279,6 +1302,9 @@ function setUniforms(p,o){
   gl.uniform2fv(U(p,'uTileOff'),o.tileOff||[0,0]);gl.uniform2f(U(p,'uConv'),o.conv??(S.render.adaptive!==false&&extF?CONV:0),S.render.exposure);
   gl.uniform2fv(U(p,'uPickNDC'),o.pick||[0,0]);gl.uniform1i(U(p,'uIgnore'),o.ignore??-1);
   gl.uniform3fv(U(p,'uSub'),o.sub||[1,0,0]);
+  const R=S.render;gl.uniform4i(U(p,'uFx'),R.objShadows!==false?1:0,R.cloudShadows!==false?1:0,R.bounce!==false?1:0,R.liveRefl!==false?1:0);
+  const hh=o.hist;gl.uniform1i(U(p,'uHistOn'),hh?1:0);
+  if(hh){const B=camBasis(hh.cam);gl.uniform2f(U(p,'uHistRes'),hh.w,hh.h);gl.uniform3fv(U(p,'uPrevPos'),hh.cam.pos);gl.uniformMatrix3fv(U(p,'uPrevMat'),false,[...B.r,...B.u,...B.f]);gl.uniform1f(U(p,'uPrevTf'),Math.tan(hh.cam.fov*D2R/2))}
 }
 
 const CONV=.5/255;   // v12 adaptive sampling: a pixel stops once its remaining noise is below ~0.5/255 on screen
@@ -1574,11 +1600,11 @@ function frame(now){
       if(!liveA||liveA.w<aw||liveA.h<ah){freeTarget(liveA);liveA=makeTarget(Math.ceil(W/2)+1,Math.ceil(H/2)+1,ACC_FMT,gl.NEAREST)}
       const ph=PHASES[livePh=(livePh+1)%4];
       const pre=prePass(rw,rh,PC*2);
-      scenePass(liveA,acc[1-cur],aw,ah,0,1,{hideSel:hide,pre,preCell:PC*2,res:[rw,rh],sub:[2,ph[0],ph[1]]});
+      scenePass(liveA,acc[1-cur],aw,ah,0,1,{hist:liveHist,hideSel:hide,pre,preCell:PC*2,res:[rw,rh],sub:[2,ph[0],ph[1]]});
       reproPass(acc[cur],acc[1-cur],rw,rh,aw,ah,ph);fr=Math.sqrt(aw*ah/(W*H))}
     else{rw=Math.max(2,Math.round(W*scale));rh=Math.max(2,Math.round(H*scale));
       const pre=prePass(rw,rh);
-      scenePass(acc[cur],acc[1-cur],rw,rh,0,1,{hideSel:hide,pre});fr=rw/W}
+      scenePass(acc[cur],acc[1-cur],rw,rh,0,1,{hist:liveHist,hideSel:hide,pre});fr=rw/W}
     liveHist={cam:JSON.parse(JSON.stringify(S.cam)),w:rw,h:rh};
     dispScale=[rw/W,rh/H];accN=0;strip=0;preValid=false;refineScale=Math.min(1,Math.max(scale*1.3,rw/W));   // v16: never refine below the resolution the moving frame just showed (no blurry first still)if(prevMoving)estFullMs=Math.max(8,ms*2.5/(fr*fr));
     dispDenoise=0;displayPass(acc[cur],null,W,H,dispScale[0],dispScale[1]);cur=1-cur;
@@ -2260,6 +2286,11 @@ function buildRender(b){
     extF?seg('Smart samples',[[true,'On'],[false,'Off']],()=>S.render.adaptive!==false,v=>{S.render.adaptive=v}):null,
     P_REPRO?seg('Motion reuse',[[true,'On'],[false,'Off']],()=>S.render.repro!==false,v=>{S.render.repro=v}):null,
     el('p',{class:'note',text:P_PRE?'Fast start traces a tiny depth image first so every pixel skips the empty air. Denoise smooths the first few refining passes. Terrain cache stores the land in GPU memory so every ray step is one lookup instead of the whole fractal. Shadow map stores the land’s shadow for the current sun, so shadows and light shafts are lookups too (it rebuilds when the sun stops moving). Smart samples stops refining each pixel once its noise is gone (sky, haze, plain ground), so the rest of the picture and the final render finish sooner. Motion reuse draws a quarter of the pixels of each moving frame and carries the rest over from the frame before, so moving views are sharper at the same speed. Leave all on unless something looks wrong.':'Fast start needs float render targets, which this graphics card doesn\'t offer. Denoise still works.'})));
+  b.append(section('Light',
+    seg('Object shadows',[[true,'On'],[false,'Off']],()=>S.render.objShadows!==false,v=>{S.render.objShadows=v}),
+    seg('Cloud shadows',[[true,'On'],[false,'Off']],()=>S.render.cloudShadows!==false,v=>{S.render.cloudShadows=v}),
+    seg('Bounce light',[[true,'On'],[false,'Off']],()=>S.render.bounce!==false,v=>{S.render.bounce=v}),
+    seg('Live reflections',[[true,'On'],[false,'Off']],()=>S.render.liveRefl!==false,v=>{S.render.liveRefl=v})));
   b.append(section('Camera',slider('Field of view',()=>S.cam.fov,v=>S.cam.fov=v,15,100,1,v=>Math.round(v)+'°'),
     slider('Depth of field',()=>S.cam.aperture,v=>S.cam.aperture=v,0,8,.05),
     slider('Focus distance',()=>S.cam.focus,v=>S.cam.focus=v,5,5000,1),
@@ -2570,7 +2601,14 @@ if(!restored)seedScene();
 repack();lastSnap=snap();updUndo();buildDots();resize();
 requestAnimationFrame(frame);
 setTimeout(()=>toast(LITE?'Running the lighter renderer on this graphics card (no reflections or light shafts)':restored?'Welcome back — your world was autosaved':'Drag to orbit · drag the sun · WASD to fly · add things from the top bar'),400);
-window.__mesa={hm:{export:exportHeightmap,import:importHeightmap,decodePNG,clear:()=>{pendingHmap=hmap.slice();hmap=new Float32Array(HM*HM);uploadHmap();changed();commit()}},erode:{start:startErosion,steps:n=>{erodeSteps(n);gl.finish();return ero&&ero.step},finish:finishErosion,running:()=>!!ero,gpu:!!GE},totalHM:()=>{if(!GE)return null;bakeTotal(GE.OUT);return readTarget(GE.OUT)},brushAt:(mode,x,z,frames=30,dt=1/60)=>{S.brush.mode=mode;pendingHmap=hmap.slice();ensureBaseHM();stroke={x,z,flat:terrainH(x,z,6),active:true};const t0=performance.now();for(let i=0;i<frames;i++){updateBrush(dt);updateBake(performance.now()+1e4)}gl.finish();const ms=(performance.now()-t0)/frames;stroke=null;refreshHmapMax();repack();commit();return ms},repack:()=>{repack()},S:()=>S,pick,openLab,makeObject,markDirty,accN:()=>accN,setQ:q=>{S.render.quality=q;W=0;resize()},
+// v17 benchmark: ms per frame of the live and refining programs at a fixed size (min of n rounds, forced to finish by a readback)
+function bench(n=8,w=512,h=320){const A=makeTarget(w,h),B=makeTarget(w,h),px=new Float32Array(4),out={};
+  const cam=JSON.parse(JSON.stringify(S.cam)),hist={cam,w,h};
+  const run=(q,s)=>{const t=performance.now();scenePass(A,B,w,h,q,1,{hideSel:true,hist:q?null:hist,sample:s,conv:0});gl.readPixels(0,0,1,1,gl.RGBA,gl.FLOAT,px);return performance.now()-t};
+  scenePass(B,A,w,h,0,1,{hideSel:true});gl.readPixels(0,0,1,1,gl.RGBA,gl.FLOAT,px);
+  for(const [k,q] of [['live',0],['refine',1]]){run(q,0);const a=[];for(let i=0;i<n;i++)a.push(run(q,i));a.sort((x,y)=>x-y);out[k]=+a[0].toFixed(2);out[k+'Med']=+a[n>>1].toFixed(2)}
+  freeTarget(A);freeTarget(B);gl.bindFramebuffer(gl.FRAMEBUFFER,null);return out}
+window.__mesa={bench,hm:{export:exportHeightmap,import:importHeightmap,decodePNG,clear:()=>{pendingHmap=hmap.slice();hmap=new Float32Array(HM*HM);uploadHmap();changed();commit()}},erode:{start:startErosion,steps:n=>{erodeSteps(n);gl.finish();return ero&&ero.step},finish:finishErosion,running:()=>!!ero,gpu:!!GE},totalHM:()=>{if(!GE)return null;bakeTotal(GE.OUT);return readTarget(GE.OUT)},brushAt:(mode,x,z,frames=30,dt=1/60)=>{S.brush.mode=mode;pendingHmap=hmap.slice();ensureBaseHM();stroke={x,z,flat:terrainH(x,z,6),active:true};const t0=performance.now();for(let i=0;i<frames;i++){updateBrush(dt);updateBake(performance.now()+1e4)}gl.finish();const ms=(performance.now()-t0)/frames;stroke=null;refreshHmapMax();repack();commit();return ms},repack:()=>{repack()},S:()=>S,pick,openLab,makeObject,markDirty,accN:()=>accN,setQ:q=>{S.render.quality=q;W=0;resize()},
   speed:(o={})=>{Object.assign(S.render,o);markDirty();return {prepass:S.render.prepass&&!!P_PRE,denoise:S.render.denoise,adaptive:S.render.adaptive!==false&&!!extF,repro:S.render.repro!==false&&!!P_REPRO,bake:S.render.bake!==false&&!!P_BAKE,shadowMap:S.render.shadowMap!==false&&!!P_SHAD}},
   set:(path,v)=>{const ks=path.split('.');let o=S;while(ks.length>1)o=o[ks.shift()];o[ks[0]]=v;changed();return v},
   terrainH:(x,z,o)=>terrainH(x,z,o),runFilter,select,
