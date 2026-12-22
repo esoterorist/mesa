@@ -225,6 +225,9 @@ body.noui #bar,body.noui #panel,body.noui #dots,body.noui #ring,body.noui #gizmo
       Felix Westin's erosion noise. Written from the article's description; no MPL code is copied.
   - Volumetric clouds: Henyey-Greenstein phase + energy-conserving scattering integration
       (Sébastien Hillaire, "Physically Based Sky, Atmosphere and Cloud Rendering in Frostbite", SIGGRAPH 2016).
+  - Cloud shadow map (v17): own code; a sun-projected map of the light that gets through the cloud slab (Beer's law),
+      in the spirit of the cloud shadow maps in Hillaire 2016 (above); light shafts read a table of its
+      averages along lines from the camera (cf. epipolar sampling, Engelhardt & Dachsbacher, I3D 2010).
   - Terrain Editor "Erode" filter: particle (droplet) hydraulic erosion after Hans Theobald Beyer's thesis (2015)
       and Sebastian Lague's Hydraulic-Erosion (MIT licence, github.com/SebLague/Hydraulic-Erosion); re-written in JS.
       v8 also uses it for the Erode brush, on a local patch under the brush.
@@ -307,6 +310,11 @@ uniform sampler2DArray uBake;uniform vec4 uBakeL[8];uniform int uBakeOn;uniform 
 uniform sampler2DArray uShad;uniform int uShadOn;uniform vec4 uShadSun;
 /* v17 lighting: feature switches, x = object (distance field) shadows, y = cloud shadows, z = bounce light, w = traced reflections in live frames */
 uniform ivec4 uFx;
+/* v17 cloud shadow map (unit 5): uCMapL = window centre xz (on the cloud base plane, along the sun), 1/extent, 1 = valid;
+   uCMapS = horizontal run toward the sun per metre of rise (xz), strength (fades out as the sun sets), texel size in m */
+uniform sampler2D uCMap;uniform vec4 uCMapL,uCMapS;
+/* shaft table (unit 7): mean of the cloud map along a line from the camera, by direction (x) and length (y, log); see raySun */
+uniform sampler2D uCRay;
 /* v17: the previous live frame (uPrev, alpha = hit distance) and its camera, for screen-space reflections; uHistOn = 1 only in live frames with a valid history */
 uniform int uHistOn;uniform vec2 uHistRes;uniform vec3 uPrevPos;uniform mat3 uPrevMat;uniform float uPrevTf;
 uniform vec2 uConv;      // v12 adaptive sampling: (noise threshold, exposure); x = 0 turns it off
@@ -549,6 +557,22 @@ float cloudDens(vec3 p,int o){
   float s=r-thr-hf*hf*0.32-(1.-smoothstep(0.,0.12,hf))*0.1;
   return clamp(s/mix(0.03,0.35,uCloudSoft),0.,1.);
 }
+float cloudSl(){return 0.016*(0.6+0.8*uCloudDark);}   // extinction per metre at full density
+#define CM_LOD 10.
+/* v17: how much sunlight reaches p through the clouds, from the baked map: points on one sun ray share one texel, so the
+   lookup is exact for any height below the clouds (mountains included). lod > 0 = average over a wider area. Near the
+   window's edge the same single fetch slides up the mip chain into the average cloudiness, so the map has no border. */
+float cloudT(vec3 p,float lod){
+  vec2 u=(p.xz+uCMapS.xy*(uCloudHeight-p.y)-uCMapL.xy)*uCMapL.z;vec2 q=abs(u)*2.;
+  float T=textureLod(uCMap,u+0.5,lod+CM_LOD*smoothstep(0.8,1.,max(q.x,q.y))).r;
+  float up=clamp((p.y-uCloudHeight)/(uCloudVol==1?uCloudThick:30.),0.,1.);   /* peaks inside the layer come out into the sun */
+  return mix(1.,T,uCMapS.z*(1.-up));
+}
+/* v17: how sunny the air is, on average, along the first s metres of a camera ray below the clouds. In the sun-projected map
+   every camera ray is a straight line that starts at the same point, so all those averages fit in one small table made
+   once per camera position (x: the average, y: the same as shaft contrast): light shafts cost one fetch, have no noise, and look the same moving and still. */
+vec2 raySun(vec3 rd,float s){vec2 d=rd.xz-uCMapS.xy*rd.y;
+  return textureLod(uCRay,vec2(atan(d.y,d.x+1e-9)/6.2831853,log2(1.+length(d)*s*0.016667)*0.111111),0.).xy;}
 float hg(float mu,float g){float g2=g*g;return (1.-g2)/pow(1.+g2-2.*g*mu,1.5);}   // Henyey-Greenstein, x 4pi (isotropic = 1)
 vec3 sky(vec3 rd,bool disc){
   /* v16: cheap single-scattering look. Rayleigh phase (1+mu^2) lifts the sky toward and away from the sun; the
@@ -577,7 +601,7 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
     if(t1<=t0)return vec4(0);
     bool hq=HQ;int N=hq?30:10;float dt=(t1-t0)/float(N);float t=t0+dt*(hq?rnd():0.5);
     float mu=dot(rd,uSunDir);float ph=mix(hg(mu,0.6),hg(mu,-0.25),0.4);
-    float sl=0.016*(0.6+0.8*uCloudDark);vec3 L=vec3(0);float T=1.;
+    float sl=cloudSl();vec3 L=vec3(0);float T=1.;
     for(int i=ZERO;i<N;i++){
       vec3 p=ro+rd*t;float d=cloudDens(p,hq?5:4);
       if(d>0.003){
@@ -602,11 +626,19 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
   float fade=exp(-tc*0.000035)*smoothstep(0.,0.06,abs(rd.y));
   return vec4(cc,c*fade);
 }
+float gRay=0.;   // v17: light shafts through the clouds: log of the brightness change of everything the ray crossed (set by fogParams, used in render)
 // returns (added colour, transmittance): fogged = col*T + add
 vec4 fogParams(vec3 ro,vec3 rd,float t,bool hq){
-  bool isSky=t>1e8;t=min(t,40000.);
+  gRay=0.;bool isSky=t>1e8;t=min(t,40000.);
   float sunA=pow(clamp(dot(rd,uSunDir),0.,1.),6.);
   float hz=isSky?0.:1.-exp(-min(t,15000.)*uHaze*0.00016);
+  bool cs=uCMapL.w>0.5&&uFx.y==1&&uShafts>0.&&ro.y<uCloudHeight&&distance(ro,uCamPos)<4.+uAperture;   /* the table holds camera rays only (not reflections) */
+  /* v17: air in cloud shadow scatters less sun than air in a gap */
+  float csk=clamp((uCloudHeight-ro.y)*0.01,0.,1.);   /* fades out as the camera climbs into the clouds */
+  float cv=1.;   /* cloud light on the fog */
+  if(cs){float tc=min(t,16000.);if(rd.y>0.)tc=min(tc,(uCloudHeight-ro.y)/rd.y);
+    vec2 rs=raySun(rd,tc);cv=mix(1.,rs.x,csk);
+    gRay=uShafts*rs.y*(1.-exp(-tc*uHaze*0.0003))*(0.25+0.75*sunA)*csk;}
   vec3 add=(uHorizon+uSunCol*sunA*0.25)*hz;float T=1.-hz;
   if(uFogDensity>0.001){
     float b=1./max(uFogHeight,1.);float a=uFogDensity*0.006;float y0=max((ro.y-uWaterLevel*float(uWaterOn))*b,-20.);
@@ -619,11 +651,11 @@ vec4 fogParams(vec3 ro,vec3 rd,float t,bool hq){
       // one random point, so shafts are clean after a few samples and also show while moving
       // v16: shafts only need the blocking height (soft, averaged: no layer cross-fade), and all points come from the
       // one layer that holds the farthest point, picked once per pixel (live frames -8 %, picture unchanged)
-      const int NS=4;float tm=min(t,2500.);float j=hq?rnd():0.5;float v=0.;   // moving frames: fixed offsets (no dither crawl); soft edges hide the steps
+      const int NS=4;float tm=min(t,2500.);float j=hq?ldSample(4).x:0.5;float v=0.;   // moving frames: fixed offsets (no dither crawl); soft edges hide the steps
       vec4 SL;float sm;int sk=bakePick(ro.xz+rd.xz*tm,SL,sm);
       for(int i=ZERO;i<NS;i++){float sq=(float(i)+j)*tm/float(NS);vec3 q=ro+rd*sq;if(q.y>uMaxH){v+=1.;continue;}float w=2.+0.006*sq;
         v+=smoothstep(-w,0.,q.y-textureLod(uShad,vec3((q.xz-SL.xy)/SL.z+0.5,float(sk)),0.).x);}   // lit at or above the blocking height (rays end on lit ground)
-      vis=mix(1.,v/float(NS),uShafts);}
+      vis=mix(1.,v/float(NS)*cv,uShafts);}
 #ifndef LITE
     else if(hq&&uShafts>0.){float s=rnd()*min(t,2500.);vec3 q=ro+rd*s;float v=1.;
       if(uBakeOn==1){
@@ -740,6 +772,11 @@ float terrSun(vec3 p,vec3 n,int id,float tcam){
 }
 /* ===== v17 seam: how much sun the clouds let through at p, toward L (owner: clouds) ===== */
 float cloudSun(vec3 p,vec3 L){
+  if(uCMapL.w>0.5)return cloudT(p,0.);   // v17: one fetch (the map is baked with the sun disc's blur, so L's jitter is not needed)
+#ifdef LIVE
+  return 1.;
+#endif
+  /* no map (thumbnails of other skies, no float targets): v16's coverage estimate */
   if(uCloudCover<=0.01||p.y>=uCloudHeight||L.y<=0.)return 1.;
   vec2 cxz=p.xz+L.xz*(uCloudHeight-p.y)/max(L.y,0.08);return 1.-0.8*cloudCov(cloudRaw(cxz,3));
 }
@@ -816,12 +853,13 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
     if(tw<th){
       tEnd=tw;vec3 pw=ro+rd*tw;vec3 nw=waterNormal(pw.xz,tw);
       float F=0.02+0.98*pow(1.-clamp(dot(nw,-rd),0.,1.),5.);
-      vec3 deep=uWaterCol*(ambient()*0.55+uSunCol*clamp(uSunDir.y,0.,1.)*0.35);
+      vec3 wsun=uSunCol*(uFx.y==1?cloudSun(pw,uSunDir):1.);   /* v17: clouds shade the water and its glitter too */
+      vec3 deep=uWaterCol*(ambient()*0.55+wsun*clamp(uSunDir.y,0.,1.)*0.35);
       vec3 under=deep;
       if(hit){vec3 pt=ro+rd*th;vec3 alb=mix(uCRock2,SANDC,0.6);   /* underwater ground is sand (what terrainAlbedo gave there) */
-        vec3 lit=alb*(ambient()*0.9+uSunCol*clamp(uSunDir.y,0.,1.)*0.9);vec3 ext=exp(-(th-tw)*uWaterAbs);under=lit*ext+deep*(1.-ext);}
+        vec3 lit=alb*(ambient()*0.9+wsun*clamp(uSunDir.y,0.,1.)*0.9);vec3 ext=exp(-(th-tw)*uWaterAbs);under=lit*ext+deep*(1.-ext);}
       nrd=reflect(rd,nw);nrd.y=abs(nrd.y);nro=pw+vec3(0,0.05,0);
-      col=under*(1.-F)+uSunCol*pow(clamp(dot(nrd,uSunDir),0.,1.),900.)*12.;
+      col=under*(1.-F)+wsun*pow(clamp(dot(nrd,uSunDir),0.,1.),900.)*12.;
       if(MAXB>1&&hq){nthr=vec3(F);cont=true;}else rthr=vec3(F);
     }else if(hit){
       tEnd=th;int id=int(h.y);vec3 p=ro+rd*th;
@@ -848,7 +886,7 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
     if(prim&&uLightCount>0)col+=lightGlow(ro,rd,tEnd);
     vec4 fg=fogParams(ro,rd,tEnd,hqp);
     vec4 cl=clouds(ro,rd,tEnd);
-    acc+=thr*((col*fg.w+fg.xyz)*(1.-cl.a)+cl.rgb*cl.a);
+    acc+=thr*(((col*fg.w+fg.xyz)*(1.-cl.a)+cl.rgb*cl.a)*exp(gRay*(1.-0.5*cl.a)));
     if(!cont)break;
     thr*=nthr*fg.w*(1.-cl.a);ro=nro;rd=nrd;
   }
@@ -901,6 +939,36 @@ void main(){ZERO=min(uFrame,0);vec2 x=uBakeDst.xy+(gl_FragCoord.xy/uRes-0.5)*uBa
       if(u>4000.||(uMaxH-u*tn<=S&&hl+u*tn-uMaxH>=min(amin,amax)*u))break;}
     Ssum+=S;vis+=clamp(48.*uTStep*amin*cth,0.,1.);}   // = the refining march's soft shadow, min(k*d/t) with k = 48
   fragColor=vec4(Ssum*0.25,vis*0.25,0,0);}
+#elif defined(CLOUDMAP)
+// v17 cloud shadow map. uBakeDst = window centre xz, extent, pass. Pass 0 (rare, amortised): the cloud field's noise on the
+// cloud base plane. Pass 1 (cheap, whole map in one frame): the share of sunlight that gets through, reading pass 0
+// (bound as uCMap) at a few heights of the slab along the sun, with Beer's law on the density the clouds are drawn with.
+void main(){ZERO=min(uFrame,0);vec2 uv=gl_FragCoord.xy/uRes;
+  if(uBakeDst.w>1.5){   /* pass 2: the shaft table (uCMap = the finished map, uBakeDst.xy = the camera's point in it) */
+    float an=uv.x*6.2831853,len=(exp2(uv.y*9.)-1.)*60.;vec2 d=vec2(cos(an),sin(an))*len*uCMapL.z,c=(uBakeDst.xy-uCMapL.xy)*uCMapL.z+0.5;
+    const int N=32;float v=0.,ws=0.;float l0=log2(len*2./(float(N)*uCMapS.w)+1e-4);
+    for(int i=ZERO;i<N;i++){float u=(float(i)+0.5)/float(N);vec2 q=d*u*u;vec2 e=abs(c+q-0.5)*2.;   /* points spaced by u^2, weighted by the stretch they stand for */
+      v+=u*textureLod(uCMap,c+q,max(l0+log2(u),0.)+CM_LOD*smoothstep(0.8,1.,max(e.x,e.y))).r;ws+=u;}
+    v/=ws;
+    /* how much sunnier than average that air is (0 with no clouds, so the mean picture keeps its brightness), contrast raised */
+    float cd=(v-textureLod(uCMap,vec2(0.5),CM_LOD).r)*uCMapS.z;
+    fragColor=vec4(mix(1.,v,uCMapS.z),cd*(cd<0.?11.:7.)/(1.+4.*abs(cd)),0,0);return;}
+  if(uBakeDst.w<0.5){fragColor=vec4(cloudRaw(uBakeDst.xy+(uv-0.5)*uBakeDst.z,4));return;}
+  float px=uBakeDst.z/uRes.x;float sy=max(uSunDir.y,0.08);float T;
+  float R=clamp(uDiscSize*1.6*uCloudHeight/sy,px*0.8,400.);   /* sun disc's penumbra at the ground, at least the filter a texel needs */
+  if(uCloudVol==1){
+    float thr=mix(0.95,0.15,uCloudCover),w=mix(0.03,0.35,uCloudSoft);const int N=10;float tau=0.;
+    /* a low sun crosses the slab almost lengthwise; the run is capped so cloud shadows keep a shape at sunset */
+    vec2 run=uSunDir.xz/sy;run*=min(1.,1.2/max(length(run),1e-3))*uCloudThick;
+    for(int i=ZERO;i<N;i++){float hf=(float(i)+0.5)/float(N);float a=float(i)*2.39996,r=sqrt(fract(float(i)*0.618+0.3))*R;
+      float s=textureLod(uCMap,uv+(run*hf+vec2(cos(a),sin(a))*r)/uBakeDst.z,0.).r-thr-hf*hf*0.32-(1.-smoothstep(0.,0.12,hf))*0.1;
+      tau+=clamp(s/w,0.,1.);}
+    tau*=cloudSl()*uCloudThick/float(N)*min(1./sy,1.6);
+    T=mix(exp(-tau),exp(-tau*0.2),0.16);   /* second term: light scattered on through the cloud keeps the cores from going black */
+  }else{T=0.;
+    for(int i=ZERO;i<6;i++){float a=float(i)*2.39996,r=sqrt((float(i)+0.5)/6.)*R;T+=cloudCov(textureLod(uCMap,uv+vec2(cos(a),sin(a))*r/uBakeDst.z,0.).r);}
+    T=1.-T/6.*mix(0.72,0.9,uCloudDark);}
+  fragColor=vec4(T);}
 #elif defined(PREPASS)
 // Cone-marched depth prepass (Aaltonen, Claybook, GDC 2018). One texel = one uPreCell x uPreCell block of
 // render pixels. We march a cone that covers the whole block and stop as soon as it touches anything, so the
@@ -1066,6 +1134,7 @@ const P_PICK=extF?(()=>{try{return program('#version 300 es\n#define PICK\n#defi
 const P_PRE=extF?(()=>{try{return program('#version 300 es\n#define PREPASS\n#define LITE\n'+FS_SCENE,true)}catch(e){console.warn('cone prepass unavailable',e.message);return null}})():null;
 const P_BAKE=extF?(()=>{try{return program('#version 300 es\n#define BAKE\n#define LITE\n'+FS_SCENE,true)}catch(e){console.warn('terrain cache unavailable',e.message);return null}})():null;
 const P_SHAD=P_BAKE?(()=>{try{return program('#version 300 es\n#define SHADOW\n#define LITE\n'+FS_SCENE,true)}catch(e){console.warn('shadow map unavailable',e.message);return null}})():null;
+const P_CMAP=extF?(()=>{try{return program('#version 300 es\n#define CLOUDMAP\n#define LITE\n'+FS_SCENE,true)}catch(e){console.warn('cloud shadow map unavailable',e.message);return null}})():null;
 const P_DISP=program(FS_DISPLAY);
 const P_RCAS=(()=>{try{return program(FS_RCAS,true)}catch(e){console.warn('sharpening unavailable',e.message);return null}})();
 const P_REPRO=extF?(()=>{try{return program(FS_REPRO,true)}catch(e){console.warn('reprojection unavailable',e.message);return null}})():null;
@@ -1103,6 +1172,18 @@ const SN=512;let shadTex=null,shadFb=null,shadOK=false,shadKey='',shadNext=0,sha
 if(P_SHAD){shadTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D_ARRAY,shadTex);gl.texStorage3D(gl.TEXTURE_2D_ARRAY,1,extFL?gl.RG32F:gl.RG16F,SN,SN,BL);
   gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);shadFb=gl.createFramebuffer()}
+
+/* v17 cloud shadow map (see cloudT / CLOUDMAP in the shader): the sunlight that gets through the clouds over a CE-metre
+   square, indexed by where a sun ray crosses the cloud base. cmRaw holds the cloud noise it is made from (two, so a new
+   window is filled over a few frames while the old one stays in use). */
+const CN=1024,CE=40000,CM_PARTS=4;let cmTex=null,cmFb=null,cmRay=null,cmRaw=[null,null];
+const cm={ok:false,key:'',raw:null,job:null,cur:0,L:[0,0,1],rayKey:''};   // raw = window in noise units {x,z,e}; job = the next one being filled
+if(P_CMAP){cmTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,cmTex);gl.texStorage2D(gl.TEXTURE_2D,11,gl.R8,CN,CN);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  cmFb=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,cmFb);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,cmTex,0);
+  cmRay=makeTarget(512,48,[gl.RG16F,gl.RG,gl.HALF_FLOAT]);gl.bindTexture(gl.TEXTURE_2D,cmRay.t);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);
+  cmRaw=[0,1].map(()=>makeTarget(CN,CN,[gl.R16F,gl.RED,gl.HALF_FLOAT]))}
 
 /* heightmap painted layer */
 const HM=512,HMS=2400;let hmap=new Float32Array(HM*HM);let hmapMax=0;
@@ -1290,6 +1371,9 @@ function setUniforms(p,o){
   gl.uniform1i(U(p,'uBake'),3);gl.uniform1i(U(p,'uBakeOn'),useBake?1:0);gl.uniform4fv(U(p,'uBakeL'),bakeL);
   const useShad=!!(useBake&&shadOK&&!o.noShad&&S.render.shadowMap!==false);gl.activeTexture(gl.TEXTURE4);gl.bindTexture(gl.TEXTURE_2D_ARRAY,useShad?shadTex:dummyArr);
   gl.uniform1i(U(p,'uShad'),4);gl.uniform1i(U(p,'uShadOn'),useShad?1:0);{const sd=sunShadDir();gl.uniform4f(U(p,'uShadSun'),sd[0],sd[1],sd[2],0)}
+  const useCM=!!(cm.ok&&!o.noBake&&S.render.cloudShadows!==false);gl.activeTexture(gl.TEXTURE5);gl.bindTexture(gl.TEXTURE_2D,o.cmRaw?o.cmRaw.t:useCM?cmTex:dummyTex);
+  gl.uniform1i(U(p,'uCMap'),5);gl.activeTexture(gl.TEXTURE7);gl.bindTexture(gl.TEXTURE_2D,useCM&&!o.cmBake?cmRay.t:dummyTex);gl.uniform1i(U(p,'uCRay'),7);
+  {const cs=cloudSlant();gl.uniform4f(U(p,'uCMapL'),cm.L[0],cm.L[1],1/cm.L[2],useCM?1:0);gl.uniform4f(U(p,'uCMapS'),cs[0],cs[1],smooth(0,.03,L.dir[1]),cm.L[2]/CN)}
   gl.uniform1i(U(p,'uPreOn'),usePre?1:0);gl.uniform1f(U(p,'uPreCell'),o.preCell||PC);gl.uniform1i(U(p,'uSample'),o.sample|0);
   gl.activeTexture(gl.TEXTURE0);
   gl.uniform4fv(U(p,'uMtn'),PK.M);gl.uniform1i(U(p,'uMtnCount'),PK.nMt);gl.uniform1f(U(p,'uMaxH'),PK.maxH);
@@ -1367,6 +1451,41 @@ function updateBake(now){
   // v16: two layers per frame while booting, four when frames are quick (nothing else needs the GPU then)
   if(!bakeOK){if(now-terrainChangeT<200)return;for(let n=booting?(gpuT.iv<24?4:2):1;n>0&&!bakeOK;n--){const k=bakeNext++;bakeLevel(k,snapC(k,cx),snapC(k,cz));if(bakeNext>=BL){bakeNext=0;bakeOK=true;bakeGen++;markDirty()}}return}
   for(let k=0;k<BL;k++){const E=BE0*2**k;if(Math.max(Math.abs(cx-bakeL[k*4]),Math.abs(cz-bakeL[k*4+1]))>E*.125){bakeLevel(k,snapC(k,cx),snapC(k,cz));break}}
+}
+
+/* ---------------- v17 cloud shadow map upkeep ---------------- */
+function cloudSlant(){const d=derived().dir,y=Math.max(d[1],.08);return [d[0]/y,d[2]/y]}
+const CQ=.0011,CQ0=[5.3,1.7];   // cloudRaw's scale and offset (keep in step with the shader)
+// The noise window is kept in the noise's own units, so every slider except a large Size change reuses it: cover, softness,
+// thickness, darkness and the sun only redo pass 1, in the same frame, and shadows follow a drag without lag or flicker.
+function updateCloudMap(){
+  if(!P_CMAP)return;
+  if(S.render.cloudShadows===false||S.sky.cloudCover<=.01||derived().dir[1]<=0){cm.ok=false;return}
+  const K=S.sky,k=CQ/K.cloudSize,cs=cloudSlant(),cam=rj?rj.cam:S.cam;
+  const want=[cam.pos[0]+cs[0]*K.cloudHeight,cam.pos[2]+cs[1]*K.cloudHeight];   // where the camera's own sun ray meets the clouds
+  const win=r=>[(r.x-CQ0[0])/k,(r.z-CQ0[1])/k,r.e/k];
+  const bad=r=>{if(!r)return true;const w=win(r);return Math.max(Math.abs(w[0]-want[0]),Math.abs(w[1]-want[1]))>CE*.08||w[2]<CE*.8||w[2]>CE*1.25};
+  if(!cm.job&&bad(cm.raw)){const e=CE*k,g=e/CN*8;cm.job={x:Math.round((want[0]*k+CQ0[0])/g)*g,z:Math.round((want[1]*k+CQ0[1])/g)*g,e,n:0}}   // snapped to whole texels: a new window repeats the old values
+  let fresh=false;
+  if(cm.job){const J=cm.job,T=cmRaw[1-cm.cur],w=win(J);let n=cm.raw?1:CM_PARTS;
+    gl.bindFramebuffer(gl.FRAMEBUFFER,T.f);gl.viewport(0,0,CN,CN);gl.useProgram(P_CMAP.prog);setUniforms(P_CMAP,{res:[CN,CN],noBake:true,frame:frameNo++});
+    gl.uniform4f(U(P_CMAP,'uBakeDst'),w[0],w[1],w[2],0);gl.enable(gl.SCISSOR_TEST);
+    for(;n>0;n--){gl.scissor(0,J.n*CN/CM_PARTS,CN,CN/CM_PARTS);gl.drawArrays(gl.TRIANGLES,0,3);J.n++}
+    gl.disable(gl.SCISSOR_TEST);
+    if(J.n>=CM_PARTS){cm.raw=J;cm.job=null;cm.cur=1-cm.cur;fresh=true}}
+  const d=derived();
+  const key=[K.cloudCover,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudSize,K.cloudHeight,d.size,Math.max(d.dir[1],.08).toFixed(5),K.cloudVol?K.cloudThick+'|'+d.dir[0].toFixed(5)+'|'+d.dir[2].toFixed(5):''].join('|');
+  let redo=fresh||!cm.ok||key!==cm.key;
+  if(redo){cm.key=key;const w=cm.L=win(cm.raw);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,cmFb);gl.viewport(0,0,CN,CN);gl.useProgram(P_CMAP.prog);setUniforms(P_CMAP,{res:[CN,CN],noBake:true,cmRaw:cmRaw[cm.cur],frame:frameNo++});
+    gl.uniform4f(U(P_CMAP,'uBakeDst'),w[0],w[1],w[2],1);gl.drawArrays(gl.TRIANGLES,0,3);
+    gl.activeTexture(gl.TEXTURE5);gl.bindTexture(gl.TEXTURE_2D,cmTex);gl.generateMipmap(gl.TEXTURE_2D);gl.activeTexture(gl.TEXTURE0);
+    cm.ok=true;markDirty()}
+  // the shaft table follows the camera (its point on the cloud base, seen along the sun)
+  const o=[cam.pos[0]+cs[0]*(K.cloudHeight-cam.pos[1]),cam.pos[2]+cs[1]*(K.cloudHeight-cam.pos[1])],rk=o.map(v=>v.toFixed(2)).join('|');
+  if(K.shafts>0&&(redo||rk!==cm.rayKey)){cm.rayKey=rk;
+    gl.bindFramebuffer(gl.FRAMEBUFFER,cmRay.f);gl.viewport(0,0,cmRay.w,cmRay.h);gl.useProgram(P_CMAP.prog);setUniforms(P_CMAP,{res:[cmRay.w,cmRay.h],cmBake:true,frame:frameNo++});
+    gl.uniform4f(U(P_CMAP,'uBakeDst'),o[0],o[1],0,2);gl.drawArrays(gl.TRIANGLES,0,3)}
 }
 
 /* ---------------- GPU hydraulic + thermal erosion (Phase 3) ---------------- */
@@ -1571,8 +1690,8 @@ function frame(now){
   requestAnimationFrame(frame);
   pollPick();gpuPoll();
   const dt=Math.min(.1,(now-lastT)/1000);lastT=now;
-  if(rj){updateBake(now);updateShadow(now);updateRender(now,dt);updateRing(false);return}   // v11: a high-res render owns the GPU until it is done
-  updateFly(dt);updateCamAnim(now);updateBrush(dt);updateErosion(now,dt);updateBake(now);updateShadow(now);
+  if(rj){updateBake(now);updateShadow(now);updateCloudMap();updateRender(now,dt);updateRing(false);return}   // v11: a high-res render owns the GPU until it is done
+  updateFly(dt);updateCamAnim(now);updateBrush(dt);updateErosion(now,dt);updateBake(now);updateShadow(now);updateCloudMap();
   const moving=interacting||now-lastChange<150||flying();
   const hide=exportPending;
   const ms=dt*1000;gpuT.iv=lerp(gpuT.iv,ms,.2);
@@ -1631,7 +1750,7 @@ function frame(now){
       gl.disable(gl.SCISSOR_TEST);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER,acc[cur].f);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,acc[1-cur].f);
       gl.blitFramebuffer(0,y0,rw,y1,0,y0,rw,y1,gl.COLOR_BUFFER_BIT,gl.NEAREST);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
-      info.strips++;dispScale=[rw/W,rh/H];if(accN===0)disp=true;
+      info.strips++;dispScale=[rw/W,rh/H];if(accN===0&&booting)disp=true;
       let stop=false;
       if(++strip>=stripN){strip=0;accN++;disp=true;
         if(gpuT.ok&&gpuT.ref)stripN=refStrips();
@@ -1653,7 +1772,7 @@ function frame(now){
     if(gpuT.ok&&gpuT.ref)spf=clamp(Math.floor(REF_BUDGET/Math.max(.05,gpuT.ref*refineScale*refineScale)),1,16);
     // the full-screen display/denoise pass runs once per frame at most: during the first sample (so strips are seen
     // arriving), when a sample finishes, or every 250 ms
-    if(disp||now-lastDispT>250){lastDispT=now;dispDenoise=denoiseFor(accN)*refineScale*refineScale;displayPass(acc[cur],null,W,H,dispScale[0],dispScale[1])}
+    if(disp||(now-lastDispT>250&&(accN>0||booting))){lastDispT=now;dispDenoise=denoiseFor(accN)*refineScale*refineScale;displayPass(acc[cur],null,W,H,dispScale[0],dispScale[1])}
     gpuEnd(info);
   }else{
     if(thumbQueue.length){const job=thumbQueue.shift();try{job()}catch(e){console.warn(e)}displayPass(acc[cur],null,W,H,dispScale[0],dispScale[1])}
@@ -2485,7 +2604,7 @@ function finishTile(x0,y0){const P=P_POST,J=rj;
 function updateRender(now,dt){
   const J=rj;if(J.state==='encode')return;
   if(J.state==='wait'){   // let the terrain cache and the shadow map settle first, so tiles match the viewport
-    const ready=(!P_BAKE||S.render.bake===false||bakeOK)&&(!P_SHAD||S.render.bake===false||S.render.shadowMap===false||!sunShadDir()[2]||shadOK);
+    const ready=(!P_BAKE||S.render.bake===false||bakeOK)&&(!P_SHAD||S.render.bake===false||S.render.shadowMap===false||!sunShadDir()[2]||shadOK)&&(!cm.job||!P_CMAP);
     if(!ready&&now-J.tw<8000)return;J.state='run';J.t0=now}
   // pacing: a fence after each batch of samples. No new work goes out until the GPU has finished the last batch,
   // so it never runs ahead of the page (that is what made long stalls), and the batch size follows how long the
