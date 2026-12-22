@@ -1123,7 +1123,9 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
 vec3 surfBasic(vec3 p,vec3 n,vec3 rd,int id,float tcam,bool hq,int shSteps,out Mat m){
   m=getMat(id,p,n);
   float ao=calcAO(p,n,id);
-  vec3 col=m.alb*indirect(p,n,id,ao,hq)*(1.-m.metal);
+  /* v17: under a cloud the light from around is weaker too, so its shade reads as one pool, on slopes that face away from the sun as well */
+  float cl=uFx.y==1?cloudSun(p,uSunDir):1.;
+  vec3 col=m.alb*indirect(p,n,id,ao,hq)*(1.-m.metal)*(0.8+0.2*cl);
   /* v17: spheres, boxes, cylinders and pyramids are convex: their lit side needs no shadow ray against themselves
      (unless something is carved or blended) */
   gSelf=-1;
@@ -1149,7 +1151,7 @@ vec3 surfBasic(vec3 p,vec3 n,vec3 rd,int id,float tcam,bool hq,int shSteps,out M
       if(uObjCount==0||sh<0.002||uFx.x==0)st=0;}
     else if(uBakeOn!=1&&li>=0&&!hq)gNoT=true;   /* no height cache yet: live frames leave the ground out of lamp shadows */
     if(st>0)sh*=softShadow(p+n*(0.0015*tcam+0.25),L,1./w,st,tmax);gNoT=false;gMask=-1;
-    if(li<0&&uFx.y==1)sh*=cloudSun(p,L);
+    if(li<0)sh*=cl;
     col+=m.alb*rad*dif*sh*(1.-m.metal);
     {vec3 Ls=li<0?uSunDir:uLightA[max(li,0)].xyz-p;float dl=length(Ls);col+=specLight(m,n,rd,Ls/dl,rad,li<0?uDiscSize:uLightB[max(li,0)].w/dl,sh);}   /* v17: the whole disc, not the jittered point: no noise, and live = still */
   }
