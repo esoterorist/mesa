@@ -10,7 +10,7 @@ export const SC={
  // row of objects close up on the ground: contact, penumbra, colour bleed, materials
  objects:[obj('cube',-26,120,9,4,'#d0342c'),obj('sphere',0,118,9,3,'#ffc25a'),obj('cylinder',24,120,8,0,'#a39a8c'),obj('sphere',-4,146,5,1,'#ece8e2'),obj('tree',48,112,12,9,'#4f7d32'),"__mesa.set('sun.el',28);__mesa.set('sun.az',250)",cam(0,22,205,0,-.16)].join(';'),
  // low over water with mountains and objects to reflect
- water:["__mesa.set('water.level',14)","__mesa.set('sky.fogDensity',.1)",obj('sphere',-60,-150,16,2,'#f2f3f5'),obj('cube',-10,-170,14,4,'#d0342c'),cam(0,9,60,0,-.05)].join(';'),
+ water:["__mesa.set('sky.fogDensity',.1)","__mesa.set('sun.el',20)",obj('sphere',-1130,620,14,2,'#f2f3f5'),obj('cube',-1085,625,11,4,'#d0342c'),obj('tree',-1165,600,14,9,'#4f7d32'),cam(-1190,9,735,.67,-.06)].join(';'),
  // high view, broken cloud: cloud shadows on the land
  clouds:["__mesa.set('sun.el',42)","__mesa.set('sky.cloudVol',true)","__mesa.set('sky.cloudCover',.55)","__mesa.set('sky.fogDensity',.1)",cam(0,420,700,0,-.42)].join(';'),
  night:["__mesa.set('sun.el',-14)",obj('sphere',0,118,9,3,'#ffc25a'),cam(0,20,190,0,-.12)].join(';'),
