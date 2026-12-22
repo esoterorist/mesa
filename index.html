@@ -572,7 +572,8 @@ float cloudT(vec3 p,float lod){
    every camera ray is a straight line that starts at the same point, so all those averages fit in one small table made
    once per camera position (x: the average, y: the same as shaft contrast): light shafts cost one fetch, have no noise, and look the same moving and still. */
 vec2 raySun(vec3 rd,float s){vec2 d=rd.xz-uCMapS.xy*rd.y;
-  return textureLod(uCRay,vec2(atan(d.y,d.x+1e-9)/6.2831853,log2(1.+length(d)*s*0.016667)*0.111111),0.).xy;}
+  float p=d.y/(abs(d.x)+abs(d.y)+1e-9);   /* direction as a 'diamond angle' (-1..3): no atan */
+  return textureLod(uCRay,vec2((d.x<0.?2.-p:p)*0.25,log2(1.+length(d)*s*0.016667)*0.111111),0.).xy;}
 float hg(float mu,float g){float g2=g*g;return (1.-g2)/pow(1.+g2-2.*g*mu,1.5);}   // Henyey-Greenstein, x 4pi (isotropic = 1)
 vec3 sky(vec3 rd,bool disc){
   /* v16: cheap single-scattering look. Rayleigh phase (1+mu^2) lifts the sky toward and away from the sun; the
@@ -945,8 +946,8 @@ void main(){ZERO=min(uFrame,0);vec2 x=uBakeDst.xy+(gl_FragCoord.xy/uRes-0.5)*uBa
 // (bound as uCMap) at a few heights of the slab along the sun, with Beer's law on the density the clouds are drawn with.
 void main(){ZERO=min(uFrame,0);vec2 uv=gl_FragCoord.xy/uRes;
   if(uBakeDst.w>1.5){   /* pass 2: the shaft table (uCMap = the finished map, uBakeDst.xy = the camera's point in it) */
-    float an=uv.x*6.2831853,len=(exp2(uv.y*9.)-1.)*60.;vec2 d=vec2(cos(an),sin(an))*len*uCMapL.z,c=(uBakeDst.xy-uCMapL.xy)*uCMapL.z+0.5;
-    const int N=32;float v=0.,ws=0.;float l0=log2(len*2./(float(N)*uCMapS.w)+1e-4);
+    float an=uv.x*4.,len=(exp2(uv.y*9.)-1.)*60.;if(an>3.)an-=4.;float dp=an>1.?2.-an:an;vec2 d=normalize(vec2((an>1.?-1.:1.)*(1.-abs(dp)),dp))*len*uCMapL.z,c=(uBakeDst.xy-uCMapL.xy)*uCMapL.z+0.5;
+    const int N=20;float v=0.,ws=0.;float l0=log2(len*2./(float(N)*uCMapS.w)+1e-4);
     for(int i=ZERO;i<N;i++){float u=(float(i)+0.5)/float(N);vec2 q=d*u*u;vec2 e=abs(c+q-0.5)*2.;   /* points spaced by u^2, weighted by the stretch they stand for */
       v+=u*textureLod(uCMap,c+q,max(l0+log2(u),0.)+CM_LOD*smoothstep(0.8,1.,max(e.x,e.y))).r;ws+=u;}
     v/=ws;
@@ -957,7 +958,7 @@ void main(){ZERO=min(uFrame,0);vec2 uv=gl_FragCoord.xy/uRes;
   float px=uBakeDst.z/uRes.x;float sy=max(uSunDir.y,0.08);float T;
   float R=clamp(uDiscSize*1.6*uCloudHeight/sy,px*0.8,400.);   /* sun disc's penumbra at the ground, at least the filter a texel needs */
   if(uCloudVol==1){
-    float thr=mix(0.95,0.15,uCloudCover),w=mix(0.03,0.35,uCloudSoft);const int N=10;float tau=0.;
+    float thr=mix(0.95,0.15,uCloudCover),w=mix(0.03,0.35,uCloudSoft);const int N=8;float tau=0.;
     /* a low sun crosses the slab almost lengthwise; the run is capped so cloud shadows keep a shape at sunset */
     vec2 run=uSunDir.xz/sy;run*=min(1.,1.2/max(length(run),1e-3))*uCloudThick;
     for(int i=ZERO;i<N;i++){float hf=(float(i)+0.5)/float(N);float a=float(i)*2.39996,r=sqrt(fract(float(i)*0.618+0.3))*R;
@@ -1182,7 +1183,7 @@ if(P_CMAP){cmTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,cmTex);gl.texSt
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
   cmFb=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,cmFb);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,cmTex,0);
-  cmRay=makeTarget(512,48,[gl.RG16F,gl.RG,gl.HALF_FLOAT]);gl.bindTexture(gl.TEXTURE_2D,cmRay.t);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);
+  cmRay=makeTarget(384,32,[gl.RG16F,gl.RG,gl.HALF_FLOAT]);gl.bindTexture(gl.TEXTURE_2D,cmRay.t);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);
   cmRaw=[0,1].map(()=>makeTarget(CN,CN,[gl.R16F,gl.RED,gl.HALF_FLOAT]))}
 
 /* heightmap painted layer */
