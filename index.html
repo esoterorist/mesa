@@ -763,7 +763,8 @@ int giPick(vec2 x,int k,out vec4 L,out float m){
   return k;}
 /* colour bleeding: each nearby object as a glowing sphere (form factor (R/d)^2, dimmed as it sinks below the surface's
    horizon). Its glow = colour x how much of the side facing p the sun reaches, plus some sky; lava glows by itself */
-vec3 objBleed(vec3 p,vec3 n,int id,vec3 amb){
+/* gl: the map layer p lies in (centre, size) and gk its number; the objects that matter are close by, so it serves them too */
+vec3 objBleed(vec3 p,vec3 n,int id,vec3 amb,vec4 gl,int gk){
   vec3 g=vec3(0);vec3 bq=p-uGiB.xyz;if(dot(bq,bq)>uGiB.w*uGiB.w)return g;
   for(int i=ZERO;i<uObjCount;i++){vec4 O=uGiO[i];if(i==id-1||O.w==0.)continue;
     vec3 v=uObjA[i].xyz-p;float d2=dot(v,v);bool em=O.w<0.;float R=abs(O.w),lim=(em?196.:49.)*R*R;if(d2>lim)continue;
@@ -771,10 +772,10 @@ vec3 objBleed(vec3 p,vec3 n,int id,vec3 amb){
     float c=clamp((dot(n,w)+0.6*s)/(1.+0.6*s),0.,1.);float win=1.-d2/lim;float ff=s*s*c*win*win;
     if(em){g+=O.rgb*ff;continue;}
     float f=0.5-0.5*dot(w,uSunDir);float su=1.;
-    if(uGiW>0.){vec4 L;float m;vec2 ox=uObjA[i].xz;int k=giPick(ox,0,L,m);su=clamp(1.+(uObjA[i].y+R*0.5-textureLod(uGi,vec3((ox-L.xy)/L.z+0.5,float(k+8)),0.).a)/(R*1.5),0.,1.);}
+    if(uGiW>0.)su=clamp(1.+(uObjA[i].y+R*0.5-textureLod(uGi,vec3((uObjA[i].xz-gl.xy)/gl.z+0.5,float(gk+8)),0.).a)/(R*1.5),0.,1.);
     g+=O.rgb*(uSunCol*(f*f*su)*1.4+amb*0.5)*ff;}
   /* in full sun a physical bleed drowns: lift it there so it still reads */
-  if(id==0&&uGiW>0.&&g.x+g.y+g.z>0.002){vec4 L;float m;int k=giPick(p.xz,0,L,m);float S=textureLod(uGi,vec3((p.xz-L.xy)/L.z+0.5,float(k+8)),0.).a;
+  if(id==0&&uGiW>0.&&g.x+g.y+g.z>0.002){float S=textureLod(uGi,vec3((p.xz-gl.xy)/gl.z+0.5,float(gk+8)),0.).a;
     g*=1.+3.*uGiW*(1.-smoothstep(1.,8.,S-p.y))*smoothstep(0.,0.5,dot(n,uSunDir));}
   return g;}
 vec3 indirect(vec3 p,vec3 n,int id,float ao,bool hq){
@@ -782,7 +783,8 @@ vec3 indirect(vec3 p,vec3 n,int id,float ao,bool hq){
   if(uFx.z==0)return amb*(0.5+0.5*n.y)*ao*0.95+uSunCol*0.06*bou*ao+uHorizon*0.04*ao;
   /* without the map: open sky, and a little sunlight returned from the side away from the sun */
   vec4 A=vec4(vec3(0.035)*(0.4+bou),0.9),D=vec4(0),G=vec4(uCLow*max(uSunDir.y,0.),0.);
-  if(uGiW>0.){vec4 L;float m;int k=giPick(p.xz,0,L,m);vec3 u=vec3((p.xz-L.xy)/L.z+0.5,float(k));
+  vec4 gl=vec4(0,0,1,0);int gk=0;
+  if(uGiW>0.){vec4 L;float m;int k=giPick(p.xz,0,L,m);gl=L;gk=k;vec3 u=vec3((p.xz-L.xy)/L.z+0.5,float(k));
     vec4 a=textureLod(uGi,u,0.),d=textureLod(uGi,u+vec3(0,0,4),0.),g=G;if(id>0)g=textureLod(uGi,u+vec3(0,0,8),0.);
     if(m>0.8&&k<3){L=giL(k+1);u=vec3((p.xz-L.xy)/L.z+0.5,float(k+1));float w=smoothstep(0.8,0.97,m);
       a=mix(a,textureLod(uGi,u,0.),w);d=mix(d,textureLod(uGi,u+vec3(0,0,4),0.),w);if(id>0)g=mix(g,textureLod(uGi,u+vec3(0,0,8),0.),w);}
@@ -790,18 +792,22 @@ vec3 indirect(vec3 p,vec3 n,int id,float ao,bool hq){
     A=mix(A,a,uGiW);D=d*uGiW;G=mix(G,g,uGiW);}
   float V=A.a;
   /* sky: first-order harmonics of the visible sky; hollows lose the pale horizon first, so what is left is the zenith's blue */
-  float f=max(V*(0.5+n.y*(1.-0.5*V)+2.*dot(n.xz,D.xy)),0.);f*=mix(1.,V,1.);
-  vec3 skyc=mix(uHorizon,uZenith,clamp(0.44+0.16*n.y+1.*(1.-V),0.,0.9))*0.93+0.01;
+  float f=max(V*(0.5+n.y*(1.-0.5*V)+2.*dot(n.xz,D.xy)),0.);f*=mix(1.,V,0.95);
+  vec3 skyc=mix(uHorizon,uZenith,clamp(0.44+0.16*n.y+0.85*(1.-V),0.,0.9))*0.93+0.01;
   vec2 sh=normalize(uSunDir.xz+vec2(1e-4));float side=0.5+0.5*dot(n.xz,sh);
-  skyc+=uSunCol*(id==0?0.08:0.4*0.08)*side*(1.-0.6*n.y);
+  skyc+=uSunCol*(id==0?0.065:0.4*0.065)*side*(1.-0.6*n.y);
   /* what isn't sky is land: its own colour under the same sky, plus the sunlight it returns */
   vec3 land=mix(uCLow,uCRock2,0.4);
-  float lift=1.3+(id==0?2.:0.)*(1.-smoothstep(0.12,0.42,uSunDir.y));   /* land only, so shadows on objects keep their bite; low sun: long blue shade, brighter against the weak sun (the eye adapts to it) */
+  float lift=1.22+(id==0?1.8:0.)*(1.-smoothstep(0.12,0.42,uSunDir.y));   /* land only, so shadows on objects keep their bite; low sun: long blue shade, brighter against the weak sun (the eye adapts to it) */
   vec3 e=skyc*f*lift+land*amb*(clamp(1.-f,0.,1.)*0.7*V)+A.rgb*uSunCol*(id==0?1.:0.5);
   if(id>0){float dn=0.5-0.5*n.y;   /* objects: undersides see the ground below, shaded by the object itself away from the sun */
-    e+=G.rgb*uSunCol*(dn*(0.25+0.75*smoothstep(-0.7,0.5,dot(n.xz,sh)))*1.3);}
+    e+=G.rgb*uSunCol*(dn*(0.25+0.75*smoothstep(-0.7,0.5,dot(n.xz,sh)))*1.1);}
   e*=ao;
-  if(uObjCount>0)e+=objBleed(p,n,id,amb)*mix(1.,ao,0.5);
+#ifdef LIVE
+  /* moving frames shade far land with smoothed normals, which catch more light than the finished picture's rough ones: even it out */
+  if(id==0)e*=1.-0.14*smoothstep(60.,400.,distance(p,uCamPos));
+#endif
+  if(uObjCount>0)e+=objBleed(p,n,id,amb,gl,gk)*mix(1.,ao,0.5);
   return e;
 }
 /* ===== v17 seam: specular highlight of a light (owner: reflections) ===== */
