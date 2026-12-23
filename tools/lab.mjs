@@ -48,7 +48,7 @@ void main(){ZERO=min(uFrame,0);gIgnore=-1;vec2 FC=gl_FragCoord.xy+uTileOff;gSeed
 #ifdef CIRRUS
   {vec4 ci=cirrus(ro,rd,1e9);col=mix(col,ci.rgb,ci.a);}
 #endif
-  vec4 fg=fogParams(ro,rd,1e9,HQ);vec4 cl=clouds(ro,rd,rd.y<-0.02&&ro.y<uCloudHeight?0.:1e9);col=((col*fg.w+fg.xyz)*(1.-cl.a)+cl.rgb*cl.a);
+  vec4 fg=fogParams(ro,rd,1e9,HQ);vec4 cl=clouds(ro,rd,rd.y<-0.02&&ro.y<uCloudHeight?0.:1e9);col=mix(col,cl.rgb,cl.a)*fg.w+fg.xyz;
   if(!(col.x==col.x&&col.y==col.y&&col.z==col.z))col=vec3(-1.);fragColor=vec4(mix(texelFetch(uPrev,ivec2(gl_FragCoord.xy),0).rgb,min(col,vec3(40.)),uBlend),cl.a);}
 #elif defined(PICK)
 void main(){`);

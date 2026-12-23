@@ -1465,7 +1465,10 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
     if(!prim)col=min(col,vec3(gSoft>0.03?4.:10.));
     vec4 fg=fogParams(ro,rd,tEnd,hqp);
     vec4 cl=clouds(ro,rd,tEnd);
-    acc+=thr*(((col*fg.w+fg.xyz)*(1.-cl.a)+cl.rgb*cl.a)*exp(gRay*(1.-0.5*cl.a)));
+    /* v18: ground fog lies in front of the clouds too. For sky rays its share is known (fogParams without the haze, which clouds() has already
+       applied); where land lies behind a cloud the fog mostly belongs to that land, so there the cloud goes on top as before */
+    if(tEnd>1e8)col=mix(col,cl.rgb,cl.a)*fg.w+fg.xyz;else col=(col*fg.w+fg.xyz)*(1.-cl.a)+cl.rgb*cl.a;
+    acc+=thr*(col*exp(gRay*(1.-0.5*cl.a)));
     if(!cont)break;
     thr*=nthr*fg.w*(1.-cl.a);ro=nro;rd=nrd;
   }
@@ -2308,7 +2311,7 @@ function updateCloudMap(){
     if(J.n>=CM_PARTS){cm.raw=J;cm.job=null;cm.cur=1-cm.cur;fresh=true;if(K.cloudVol)markDirty()}}
   if(!shade)return;
   const d=derived();
-  const key=[K.cloudCover,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudSize,K.cloudHeight,d.size,Math.max(d.dir[1],.08).toFixed(5),K.cloudVol?K.cloudThick+'|'+d.dir[0].toFixed(5)+'|'+d.dir[2].toFixed(5):''].join('|');
+  const key=[K.cloudCover,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudSize,K.cloudHeight,d.size,Math.max(d.dir[1],.08).toFixed(5),K.cloudVol?cn.done+'|'+K.cloudThick+'|'+d.dir[0].toFixed(5)+'|'+d.dir[2].toFixed(5):''].join('|');
   let redo=fresh||!cm.ok||key!==cm.key;
   if(redo){cm.key=key;const w=cm.L=win(cm.raw);
     gl.bindFramebuffer(gl.FRAMEBUFFER,cmFb);gl.viewport(0,0,CN,CN);gl.useProgram(P_CMAP[1].prog);setUniforms(P_CMAP[1],{res:[CN,CN],noBake:true,cmRaw:cmRaw[cm.cur],frame:frameNo++});
@@ -2362,7 +2365,7 @@ function giFade(k,a){gl.bindFramebuffer(gl.FRAMEBUFFER,giFb);for(let i=0;i<3;i++
   const moved=giCurL[k*4]!==giNewL[k*4]||giCurL[k*4+1]!==giNewL[k*4+1]||!gi.ok;
   if(a<1&&!moved){gl.enable(gl.BLEND);gl.blendColor(0,0,0,a);gl.blendFunc(gl.CONSTANT_ALPHA,gl.ONE_MINUS_CONSTANT_ALPHA)}
   gl.drawArrays(gl.TRIANGLES,0,3);gl.disable(gl.BLEND);gl.activeTexture(gl.TEXTURE0);giCurL.set(giNewL.subarray(k*4,k*4+4),k*4)}
-function giKey(){const T=S.terrain,K=S.sky;return [bakeKey,bakeGen,gi.hm,derived().dir.map(v=>v.toFixed(3)),T.low,T.rock,T.rock2,T.snow,T.snowLine,T.grass,JSON.stringify(S.water),S.render.cloudShadows!==false?[K.cloudCover,K.cloudSize,K.cloudHeight,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudThick,cm.ok]:0].join('|')}
+function giKey(){const T=S.terrain,K=S.sky;return [bakeKey,bakeGen,gi.hm,derived().dir.map(v=>v.toFixed(3)),T.low,T.rock,T.rock2,T.snow,T.snowLine,T.grass,JSON.stringify(S.water),S.render.cloudShadows!==false?[K.cloudCover,K.cloudSize,K.cloudHeight,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudThick,cm.ok,K.cloudVol&&cn.done]:0].join('|')}
 const giOff=()=>off(P_BAKE)||off(P_GIR)||off(P_GIG)||off(P_GIF)||S.render.bounce===false||S.render.bake===false;
 const giReady=()=>giOff()||(gi.ok&&gi.w>=1&&!gi.tasks.length&&gi.any<0&&gi.key===giKey());
 function updateGi(now,moving){
@@ -2581,9 +2584,9 @@ function gpuPoll(){if(!extT)return;const disj=gl.getParameter(extT.GPU_DISJOINT_
 let spf=1,spfCeil=16,liveCeil=1,liveR=false;   // refining samples per frame (when one strip is the whole picture); fallback ceilings
 function refStrips(){const c=gpuT.ok&&gpuT.ref?gpuT.ref*refineScale*refineScale:estFullMs*refineScale*refineScale;return clamp(Math.ceil(c/STRIP_BUDGET),1,32)}
 // a map that is about to appear would start the picture over: let it in first
-const arriving=()=>P_CMAP.some(P=>ok(P)&&!P.used)&&!P_CMAP.some(off)||!giOff()&&(ok(P_GIR)&&!P_GIR.used&&ok(P_GIG)&&ok(P_GIF)||gi.tasks.length>0&&!gi.ok);
+const arriving=()=>S.sky.cloudVol&&S.sky.cloudCover>.01&&!cloudReady()&&boot.pic||P_CMAP.some(P=>ok(P)&&!P.used)&&!P_CMAP.some(off)||!giOff()&&(ok(P_GIR)&&!P_GIR.used&&ok(P_GIG)&&ok(P_GIF)||gi.tasks.length>0&&!gi.ok);
 function refineOK(){const P=sceneProg(1,bakeOn());if(P.st===0)build(P);return can(P)}
-const thumbReady=()=>{if(P_SCENE.st===0)build(P_SCENE);return can(P_SCENE)};
+const thumbReady=()=>{if(P_SCENE.st===0)build(P_SCENE);return cloudReady()&&can(P_SCENE)};
 // once the picture is finished and nothing is being touched: build what may be needed later, one program at a time, and give
 // each a one-pixel first draw, so opening the Terrain lab or dragging one of its sliders doesn't stall on it
 let warmT=null;
@@ -3493,7 +3496,7 @@ function finishTile(x0,y0){const P=P_POST,J=rj;
 function updateRender(now,dt){
   const J=rj;if(J.state==='encode')return;
   if(J.state==='wait'){   // let the terrain cache and the shadow map settle first, so tiles match the viewport
-    const ready=(!bakeWanted()||bakeOK)&&shadowReady()&&(!cm.job||P_CMAP.some(off))&&giReady()&&boot.main();
+    const ready=(!bakeWanted()||bakeOK)&&shadowReady()&&(!cm.job||P_CMAP.some(off))&&giReady()&&(cloudReady()||!S.sky.cloudVol)&&boot.main();
     if(!ready&&now-J.tw<8000)return;J.state='run';J.t0=now}
   // pacing: a fence after each batch of samples. No new work goes out until the GPU has finished the last batch,
   // so it never runs ahead of the page (that is what made long stalls), and the batch size follows how long the

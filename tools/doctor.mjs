@@ -3,7 +3,7 @@
 //
 //   node tools/doctor.mjs <index.html> [--sky] [--out DIR] [--only REGEXP] [--fuzz N] [--seed N] [--base old.html] [--accept]
 //     --sky       sky and clouds only (starts in seconds; the full app needs ~3 minutes in software GL)
-//     --only      run only checks whose name matches (lint, scene, steady, tiles, sweep, motion, light, extremes, fuzz, speed)
+//     --only      run only checks whose name matches (lint, scene, steady, tiles, sweep, motion, light, late, extremes, fuzz, speed)
 //     --fuzz N    N random worlds (default 6); --seed makes them repeatable (each finding prints what to rerun)
 //     --base      an older build to compare speed with
 //     --accept    write today's findings to tools/doctor-known.json: they are listed as "known" from then on
@@ -104,7 +104,7 @@ export async function examine(file,o={}){
   const D=new Doctor(o),src=o.src||fs.readFileSync(file,'utf8'),T0=Date.now();
   if(D.want('lint')){D.log('lint: reading the source');lint(D,src)}else{const q={add(){}};lint(q,src);D.range=q.range}
   if(Object.keys(D.range).length<12)D.add('BUG','lint','slider list','the doctor can no longer read the sliders from the source: update its pattern');
-  if(!/scene|steady|tiles|sweep|motion|light|extremes|fuzz|speed/.test(D.only||'scene'))return finish(D,T0);
+  if(!/scene|steady|tiles|sweep|motion|light|late|extremes|fuzz|speed/.test(D.only||'scene'))return finish(D,T0);
   const tmp=path.join(D.out,'_build.html');fs.writeFileSync(tmp,src.replace('<head>','<head><script>('+GUARD+')()</'+'script>'));
   let p;try{p=await (D.sky?openSky:open)(tmp,{browser:o.browser})}catch(e){D.add('BUG','start','start-up',e.message.slice(0,700));return finish(D,T0)}
   const note=async(check,where,r,extra={})=>{for(const s of r){const pics=[];if(s.pic){pics.push(await s.pic.png());if(s.at)pics.push(await crop(s.pic,...s.at,64))}D.add(s.sev,check,`${where}: ${s.k}`,s.msg,{pics,...extra})}};
@@ -134,6 +134,7 @@ export async function examine(file,o={}){
     let fl=0,at=[0,0],wm=0;for(let q=0;q<W*H;q++){let z=0;for(let i=1;i<M-1;i++){const u=g[i][q]-g[i-1][q],v=g[i+1][q]-g[i][q];if(u*v<0)z+=Math.min(Math.abs(u),Math.abs(v))}fl+=z/(M-2);if(z>wm){wm=z;at=[q%W,Math.floor(q/W)]}}fl/=W*H;
     D.notes.push(`${n}: flicker while flying ${fl.toFixed(3)}/255`);if(fl>.6)D.add('LOOK','motion',n+': flicker',`pixels jitter back and forth by ${fl.toFixed(2)}/255 on average while flying`,{pics:[await F[4].png(),await crop(F[4],...at,64)]})}}
   if(D.want('light'))await lightCheck(D,p,src);
+  if(D.want('late'))await lateCheck(D,p);
   if(D.want('extremes')){D.log('extremes: every slider at both ends');for(const [k,[lo,hi,label]] of Object.entries(D.range||{}).filter(([k])=>!D.sky||/^(sky|sun)\./.test(k)))for(const v of [lo,hi]){await p.scene(SC.cumulus);await p.run(`{S.${k}=${v};changed();0}`);await p.maps();
     const r=(await symptoms(p,{w:120,h:75,spp:16})).filter(x=>x.sev==='BUG');await note('extremes',`${label} = ${v}`,r)}
     /* scenes from older versions have fewer settings: each one missing in turn must not break anything */
@@ -160,6 +161,15 @@ async function lightCheck(D,p,src){
     D.notes.push(`light ${n}: map/cloud match ${c.toFixed(2)}, sunlight through ${(my*100).toFixed(0)} % (clouds say ${(mx*100).toFixed(0)} %)`);
     if(xx/N>.004&&c<.75)D.add(c<.5?'BUG':'LOOK','light',n,`shadows on the ground don't match the clouds above (correlation ${c.toFixed(2)})`);if(Math.abs(mx-my)>.18)D.add('LOOK','light',n+': amount',`the ground gets ${(my*100).toFixed(0)} % of the sun, the clouds let ${(mx*100).toFixed(0)} % through`)}}
 
+/* things that arrive late (noise volumes, coverage window): whatever was made before must be made again, or it stays wrong for good.
+   Take the noise away, let the shadow map be made without it, give it back, and compare the map with one made from scratch */
+async function lateCheck(D,p){if(await p.run("typeof cn==='undefined'||!('done' in cn)")){D.notes.push('late: no noise volumes in this build');return}
+  D.log('late: does everything catch up when a map arrives late?');await p.scene(CLOUDS.cumulus);
+  const e=await p.run(`(()=>{const rd=()=>{const f=gl.createFramebuffer(),n=256,a=new Uint8Array(n*n*4);gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,cmTex,0);gl.readPixels(384,384,n,n,gl.RGBA,gl.UNSIGNED_BYTE,a);gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.deleteFramebuffer(f);return a};
+    const up=()=>{for(let i=0;i<20;i++)updateCloudMap()};cn.done=false;cm.key='';up();const x=rd();cn.done=true;up();const a=rd();cm.key='';up();const b=rd();let d=0,z=0;for(let i=0;i<a.length;i+=4){if(Math.abs(a[i]-b[i])>12)d++;if(Math.abs(x[i]-b[i])>12)z++}return {stale:d/(a.length/4),can:z/(a.length/4)}})()`);
+  D.notes.push(`late: ${(e.can*100).toFixed(1)} % of the shadow map depends on the noise, ${(e.stale*100).toFixed(1)} % stays stale`);
+  if(e.stale>.002)D.add('BUG','late','cloud shadows',`${(e.stale*100).toFixed(1)} % of the cloud shadow map stays as it was before the noise arrived`)}
+
 async function finish(D,T0){
   const known=fs.existsSync(KNOWN)?JSON.parse(fs.readFileSync(KNOWN,'utf8')):{};for(const f of D.f)if(known[f.id]!==undefined)f.known=known[f.id]||'accepted';
   D.f.sort((a,b)=>(!!a.known-!!b.known)||(a.sev<b.sev?-1:a.sev>b.sev?1:0));const nu=D.f.filter(f=>!f.known),bugs=nu.filter(f=>f.sev==='BUG').length;
@@ -181,6 +191,7 @@ const PLANTS=[
   ['moving frames too bright','scene',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(!HQ)return vec4(uSunCol,0.5);'),/moving vs still/],
   ['tile offset forgotten','tiles',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(gl_FragCoord.x<30.)return vec4(0.);'),/tiles/],
   ['shadow map out of step with the clouds','light',s=>s.replace(/(float cloudT\(vec3 p,float lod\)\{)/,'$1p.xz+=1500.;'),/light/],
+  ['shadows made before the noise arrived','late',s=>s.replace("K.cloudVol?cn.done+'|'+","K.cloudVol?"),/late/],
   ['jump in a slider','sweep',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(uCloudCover>0.62)return vec4(0.);'),/sweep.*Cover/],
   ['clouds pop while flying','motion',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(ro.x>6.&&ro.x<8.5)return vec4(0.);'),/motion/],
 ];
