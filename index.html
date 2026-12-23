@@ -2767,8 +2767,9 @@ function updUndo(){$('#undo').disabled=!undoS.length;$('#redo').disabled=!redoS.
 function f32ToB64(a){const q=new Int16Array(a.length);for(let i=0;i<a.length;i++)q[i]=clamp(Math.round(a[i]*20),-32767,32767);const b=new Uint8Array(q.buffer);let s='';for(let i=0;i<b.length;i+=8192)s+=String.fromCharCode.apply(null,b.subarray(i,i+8192));return btoa(s)}
 function b64ToF32(s){const b=Uint8Array.from(atob(s),c=>c.charCodeAt(0));const q=new Int16Array(b.buffer);const a=new Float32Array(q.length);for(let i=0;i<q.length;i++)a[i]=q[i]/20;return a}
 let hmapSavedVersion=0,hmapVersion=0;
-function scheduleSave(withH){if(withH)hmapVersion++;clearTimeout(saveTimer);saveTimer=setTimeout(()=>{try{localStorage.setItem('mesa.scene',JSON.stringify({...S,uidN}));
-  if(hmapVersion!==hmapSavedVersion){localStorage.setItem('mesa.hmap',hmapMax>0||hmap.some(v=>v!==0)?f32ToB64(hmap):'');hmapSavedVersion=hmapVersion}}catch(e){}},800)}
+function saveNow(){try{localStorage.setItem('mesa.scene',JSON.stringify({...S,uidN}));
+  if(hmapVersion!==hmapSavedVersion){localStorage.setItem('mesa.hmap',hmapMax>0||hmap.some(v=>v!==0)?f32ToB64(hmap):'');hmapSavedVersion=hmapVersion}}catch(e){}}
+function scheduleSave(withH){if(withH)hmapVersion++;clearTimeout(saveTimer);saveTimer=setTimeout(saveNow,800)}
 function loadSaved(){try{const s=localStorage.getItem('mesa.scene');if(!s)return false;const o=JSON.parse(s);if(o.v!==1)return false;const d=defaultState();
   S={...d,...o,sun:{...d.sun,...o.sun},sky:{...d.sky,...o.sky},terrain:{...d.terrain,...o.terrain},water:{...d.water,...o.water},cam:{...d.cam,...o.cam},render:{...d.render,...o.render},brush:{...d.brush,...o.brush,mode:'off'},dots:{...d.dots,...o.dots}};
   uidN=o.uidN||100;const h=localStorage.getItem('mesa.hmap');if(h){const a=b64ToF32(h);if(a.length===HM*HM){hmap=a;uploadHmap()}}return true}catch(e){return false}}
@@ -3399,6 +3400,12 @@ function seedScene(){
   repack();
   const cz=260;S.cam.pos=[0,Math.max(groundY(0,cz),groundY(0,cz-80))+110,cz];S.cam.yaw=0;S.cam.pitch=-0.1;S.sel=-1;
 }
+// v17: the graphics driver can reset (sleep, GPU switch, a crash elsewhere) and everything on the GPU is gone. The scene is
+// safe on the CPU: save it and start again. A second reset within 30 s means reloading won't help, so say so instead.
+cv.addEventListener('webglcontextlost',e=>{e.preventDefault();clearTimeout(saveTimer);saveNow();let again=true;
+  try{again=performance.timeOrigin-(+sessionStorage.getItem('mesa.reset')||0)<30000;sessionStorage.setItem('mesa.reset',Date.now())}catch(x){}
+  if(!again){location.reload();return}
+  $('#err h2').textContent='The graphics driver restarted';$('#errmsg').textContent='Your scene is saved in this browser. Reload the page to go on.';$('#err').style.display='grid'});
 const restored=loadSaved();
 if(!restored)seedScene();
 repack();lastSnap=snap();updUndo();buildDots();resize();
