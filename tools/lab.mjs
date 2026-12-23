@@ -70,6 +70,6 @@ const PAGE=`window.__lab=__get(\`(()=>{const b64=a=>{const u=new Uint8Array(a.bu
       dispDenoise=dn;displayPass(T,D.f,w,h,1,1);const ldr=new Uint8Array(w*h*4);gl.bindFramebuffer(gl.FRAMEBUFFER,D.f);gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,ldr);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
       return {w,h,ms,hdr:b64(hdr),ldr:b64(ldr)}},
     motion(n,code,keep,s){const out=[],go=eval('($k)=>{'+(code||'')+'}');liveHist=null;gpuT.off=true;gpuT.ok=false;
-      for(let k=0;k<n;k++){go(k);repack();markDirty();scale=s;liveCeil=s;__loop.step(1);
+      for(let k=0;k<n;k++){go(k);repack();markDirty();/* our clock runs ahead of the real one: without this the app thinks the view came to rest */lastChange=Math.max(lastChange,__loop.t);scale=s;liveCeil=s;__loop.step(1);
         if(k>=n-keep){const w=W,h=H,ldr=new Uint8Array(w*h*4);size(w,h);displayPass(acc[1-cur],D.f,w,h,dispScale[0],dispScale[1]);gl.bindFramebuffer(gl.FRAMEBUFFER,D.f);gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,ldr);gl.bindFramebuffer(gl.FRAMEBUFFER,null);out.push({w,h,ldr:b64(ldr)})}}
       return out}}})()\`)`;

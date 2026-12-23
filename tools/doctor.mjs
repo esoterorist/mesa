@@ -133,6 +133,11 @@ export async function examine(file,o={}){
     /* flicker: a pixel that goes up and down again, against how much it moves in one direction */
     let fl=0,at=[0,0],wm=0;for(let q=0;q<W*H;q++){let z=0;for(let i=1;i<M-1;i++){const u=g[i][q]-g[i-1][q],v=g[i+1][q]-g[i][q];if(u*v<0)z+=Math.min(Math.abs(u),Math.abs(v))}fl+=z/(M-2);if(z>wm){wm=z;at=[q%W,Math.floor(q/W)]}}fl/=W*H;
     D.notes.push(`${n}: flicker while flying ${fl.toFixed(3)}/255`);if(fl>.6)D.add('LOOK','motion',n+': flicker',`pixels jitter back and forth by ${fl.toFixed(2)}/255 on average while flying`,{pics:[await F[4].png(),await crop(F[4],...at,64)]})}}
+  /* full app only: what is really on screen while flying (checkerboard + history), against a still from the same spot */
+  if(D.want('motion')&&!D.sky){for(const n of names.filter(n=>['default','cumulus','tops','water'].includes(n))){await p.scene(SC[n]);const f=(await p.motion(16,'S.cam.pos[0]+=.6;S.cam.yaw+=.002',{scale:.5}))[0];await p.maps();const s=await p.shot({w:f.w,h:f.h,spp:12}),a=L8(s),b=L8(f),w=f.w,h=f.h;
+    const cm=await p.run('({p:S.cam.pitch,f:S.cam.fov*D2R})'),hz=(1-Math.tan(cm.p)/Math.tan(cm.f/2))*h/2,wb=worstBlock(b,a,w,h),q=seams(b,w,h).filter(z=>z.v||Math.abs(z.k-hz)>h*.03),m=meanOf(b)-meanOf(a);D.notes.push(`${n}: on screen while flying: mean off by ${m.toFixed(1)}/255, worst patch ${wb.d.toFixed(0)}`);
+    if(q.length)D.add('BUG','motion',n+': line on screen',`a line right across the moving picture at ${q[0].v?'column':'row'} ${q[0].k}`,{pics:[await f.png()]});
+    if(Math.abs(wb.d)>30||Math.abs(m)>5)D.add('LOOK','motion',n+': on screen',`the moving picture differs from the still one (mean ${m.toFixed(1)}, worst patch ${wb.d.toFixed(0)}/255)`,{pics:[await f.png(),await s.png(),await crop(f,wb.x+12,wb.y+12)]})}}
   if(D.want('light'))await lightCheck(D,p,src);
   if(D.want('late'))await lateCheck(D,p);
   if(D.want('extremes')){D.log('extremes: every slider at both ends');for(const [k,[lo,hi,label]] of Object.entries(D.range||{}).filter(([k])=>!D.sky||/^(sky|sun)\./.test(k)))for(const v of [lo,hi]){await p.scene(SC.cumulus);await p.run(`{S.${k}=${v};changed();0}`);await p.maps();
