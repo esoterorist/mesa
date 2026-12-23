@@ -858,7 +858,7 @@ vec3 cloudPhase(float mu){return vec3(mix(hg(mu,-0.2),min(hg(mu,0.85),20.),0.45)
 /* metres of full-density cloud toward the sun. Moving and still frames cover the same distance, with 3 or 4 taps
    (the few start a little deeper: matched to the many) */
 float cloudSunDepth(vec3 p,float lod){
-  const int N=HQ?4:3;const float G=HQ?2.8:3.;float len=uCloudThick*(HQ?0.0253:0.065),a=0.,ld=HQ?0.:3.5,w=cloudW();
+  const int N=HQ?4:3;const float G=HQ?2.8:3.;float len=uCloudThick*(HQ?0.0253:0.065),a=0.,ld=HQ?0.:0.12/cloudSl(),w=cloudW();
   for(int i=ZERO;i<N;i++){float t=a+len*0.5;vec3 q=p+uSunDir*t;float hf=(q.y-uCloudHeight)/uCloudThick;if(hf>=1.)break;
     float s=cloudBody(q.xz,max(hf,0.)),r=max(t,6.*exp2(lod))*0.0006;
     if(i<N-1&&s>-CLOUD_A)s=cloudField(q,s,max(hf,0.02),lod+float(i)*(HQ?0.7:1.),false);
@@ -903,7 +903,7 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
         /* where in this stretch the cloud is: light and distance are taken in the middle of it */
         float e0=s0<0.?s0/(s0-s):0.,e1=s<0.?s0/(s0-s):1.,le=max(e1-e0,0.02);
         if(d>0.001){float a=exp(-d*sl*dt),v=T*(1.-a),tl=tp+dt*e0+min(0.5*le*dt,0.7*le/(d*sl));
-          if(v>(hq?0.06:0.015)||T>0.99){float m=clamp((tl-tp)/dt,0.,1.),bi=gBil;li=cloudLight(ro+rd*tl,s0<-0.5?b:mix(b0,b,m),s0<0.?bi:mix(n0,bi,m),ph,sl,max(lod,0.)*1.4+0.5);gBil=bi;}   /* (what adds next to nothing reuses the last light) */
+          if(v>(hq?0.06:0.04)||T>0.99){float m=clamp((tl-tp)/dt,0.,1.),bi=gBil;li=cloudLight(ro+rd*tl,s0<-0.5?b:mix(b0,b,m),s0<0.?bi:mix(n0,bi,m),ph,sl,max(lod,0.)*1.4+0.5);gBil=bi;}   /* (what adds next to nothing reuses the last light) */
           L+=v*li;Tt+=v*tl;T*=a;if(T<TC)break;}}
       if(t>=t1)break;
       s0=s;b0=b;n0=gBil;tp=t;if(tn>t){t=tn;continue;}tn=0.;
