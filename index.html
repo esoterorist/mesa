@@ -847,12 +847,30 @@ vec4 cirrus(vec3 ro,vec3 rd,float tEnd){
   col=mix(col,uHorizon,1.-exp(-t*uHaze*0.000014));
   return vec4(col,al*exp(-t*0.000007)*smoothstep(-0.01,0.07,rd.y));
 }
-/* light that a bit of cloud at p sends to the eye. ph = phase, skyA = ambient light: two short taps toward the sun (Beer's law) */
-vec3 cloudLight(vec3 p,float d,float ph,vec3 skyA,float lod){
-  float ld=0.;for(int i=ZERO;i<2;i++)ld+=cloudDen(p+uSunDir*(uCloudThick*(i==0?0.15:0.45)),lod,false)*(i==0?0.4:0.6);
-  float Tl=exp(-ld*uCloudThick*0.0072*(0.6+0.8*uCloudDark))*(1.-exp(-d*8.)*0.5);
-  float hf=(p.y-uCloudHeight)/uCloudThick;
-  return uSunCol*Tl*ph*0.8+skyA*(0.35+0.65*hf)*(1.-0.6*uCloudDark);}
+/* ----- v18 cloud light. Sun: optical depth from a few taps whose spacing grows toward the sun (first ones near, so billows shade each
+   other; the last one far, so a cloud shades itself), each blurred as wide as its share of the cone. That depth goes through three
+   octaves of scattering, each reaching deeper and more even in direction than the one before. Sky and ground: from how much cloud lies above. */
+vec3 cloudPhase(float mu){return vec3(mix(hg(mu,-0.2),min(hg(mu,0.85),20.),0.45),mix(hg(mu,-0.12),hg(mu,0.5),0.5),mix(1.,hg(mu,0.25),0.5));}
+/* metres of full-density cloud toward the sun. Moving and still frames cover the same distance, with 3 or 5 taps */
+float cloudSunDepth(vec3 p,float lod){
+  const int N=HQ?5:3;const float G=HQ?2.2:4.;float len=uCloudThick*(HQ?0.0192:0.0405),a=0.,ld=0.,w=cloudW();
+  for(int i=ZERO;i<N;i++){float t=a+len*0.5;vec3 q=p+uSunDir*t;float hf=(q.y-uCloudHeight)/uCloudThick;if(hf>=1.)break;
+    float s=cloudBody(q.xz,max(hf,0.)),r=t*0.0006;
+    if(i<N-1&&s>-CLOUD_A)s=cloudField(q,s,max(hf,0.02),lod+float(i)*(HQ?0.5:1.),false);
+    ld+=len*clamp((s-0.5*w)/(w+r)+0.5,0.,1.);a+=len;len*=G;}
+  return ld;}
+/* light that a bit of cloud at p sends to the eye. ph = the three phases, b = the body's field there (more = deeper in, or in a crease) */
+vec3 cloudLight(vec3 p,float b,vec3 ph,float sl,float lod){
+  float hf=clamp((p.y-uCloudHeight)/uCloudThick,0.,1.),tau=cloudSunDepth(p,lod)*sl;
+  float cr=smoothstep(-0.14,0.16,b),low=1.-smoothstep(0.05,0.35,uSunDir.y);
+  vec3 sun=uSunCol*(0.50*ph.x*exp(-tau)+0.32*ph.y*exp(-tau*0.25)+0.12*ph.z/(1.+0.2*tau))*mix(1.12,0.6,cr)*(1.+0.35*low);
+  /* cloud above p: the body's own height profile, turned round. Two-stream: diffuse light falls off as 1/(1+k tau) */
+  float top=max(min(sqrt(max(b/0.3+hf*hf,0.)),0.95)-hf,0.),V=1./(1.+0.13*sl*uCloudThick*top*(0.4+2.*max(b,0.)));
+  /* ragged bases: what hangs low is darker than the hollows between */
+  float h1=hf*max(uCloudThick*0.02,6.),rag=mix(0.55+0.5*min(h1,2.),1.,smoothstep(2.,5.,h1));
+  vec3 skyU=uZenith*(1.3-0.6*low)+uHorizon*(0.12+0.1*low),gnd=(uSunCol*max(uSunDir.y,0.)*(1.-0.75*uCloudCover)+ambient())*vec3(0.20,0.19,0.165);
+  float dn=1.-hf;
+  return sun+(skyU*V*mix(1.,0.55,cr)+uHorizon*0.16*V+gnd*dn*dn*0.45)*rag*(1.-0.6*uCloudDark);}
 vec4 clouds(vec3 ro,vec3 rd,float tEnd){
   if(uCloudCover<0.01)return vec4(0);
   vec3 skyA=ambient();
@@ -863,7 +881,7 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
     float ry=abs(rd.y)<1e-4?1e-4:rd.y,ta=(uCloudHeight-ro.y)/ry,tb=(uCloudHeight+uCloudThick-ro.y)/ry;
     float t0=max(min(ta,tb),0.),t1=min(min(max(ta,tb),tEnd),t0+9000.);
     if(t1<=t0||t0>40000.)return vec4(0);
-    bool hq=HQ;float TC=hq?0.02:0.05;int N=hq?60:t0>0.?24:34;float mu=dot(rd,uSunDir);float ph=mix(hg(mu,0.6),hg(mu,-0.25),0.4);
+    bool hq=HQ;float TC=hq?0.02:0.05;int N=hq?60:t0>0.?24:34;float mu=dot(rd,uSunDir);vec3 ph=cloudPhase(mu);
     float px=2.*tan(uFov*0.5)/uRes.y,sl=cloudSl(),w=cloudW(),A=CLOUD_A,g=0.0012*length(rd.xz)/uCloudSize+0.7*abs(rd.y)/uCloudThick;
     float dm=uCloudThick*(hq?0.025:0.035)*(0.7+min(t0*0.00025,3.)),gr=hq?0.006:0.012,j=hq?ldSample(4).y:0.5;
     vec3 L=vec3(0);float T=1.,Tt=0.,s0=-1.,tp=t0,t=t0+dm*j;float tn=0.;
@@ -878,14 +896,14 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
         float d=abs(s-s0)>1e-4?abs(I1-I0)/abs(s-s0):clamp(s/ww,0.,1.);
         /* where in this stretch the cloud is: light and distance are taken in the middle of it */
         float e0=s0<0.?s0/(s0-s):0.,e1=s<0.?s0/(s0-s):1.,le=max(e1-e0,0.02);
-        if(d>0.001){float a=exp(-d*sl*dt),v=T*(1.-a),tl=tp+dt*e0+min(0.5*le*dt,0.7*le/(d*sl));L+=v*cloudLight(ro+rd*tl,d/le,ph,skyA,max(lod,0.)+1.);Tt+=v*tl;T*=a;if(T<TC)break;}}
+        if(d>0.001){float a=exp(-d*sl*dt),v=T*(1.-a),tl=tp+dt*e0+min(0.5*le*dt,0.7*le/(d*sl));L+=v*cloudLight(ro+rd*tl,b,ph,sl,max(lod,0.)+0.5);Tt+=v*tl;T*=a;if(T<TC)break;}}
       if(t>=t1)break;
       s0=s;tp=t;if(tn>t){t=tn;continue;}tn=0.;
       /* the shortest step that still gets there in time: relaxed near a cloud and near the eye, stricter as steps run out */
       float fi=float(i)/float(N);t=min(t+max(max(-0.8*s/g,dm+gr*(t-t0)),mix(0.2,0.9,clamp(-8.*s,0.,1.))*(t1-t)/float(N-i)*clamp(t*0.0007+fi*fi,0.1,1.)),t1);}
     float al=1.-T;if(al<0.001)return vec4(0);
     if(T<TC)al=1.;
-    vec3 c=L/(1.-T);Tt/=1.-T;c=mix(c,uHorizon,1.-exp(-Tt*uHaze*0.00007));
+    vec3 c=L/(1.-T);Tt/=1.-T;c=mix(c,sky(vec3(rd.x,max(rd.y,0.)*0.5,rd.z),false),1.-exp(-Tt*uHaze*0.00007));
     return vec4(c,al*exp(-Tt*0.00003)*(1.-smoothstep(0.35,1.,Tt/40000.)));
   }
   if(abs(rd.y)<1e-4)return vec4(0);
