@@ -899,11 +899,11 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
     float dm=hq?uCloudThick*0.025*(0.7+min(t0*0.00025,3.)):0.,k1=sqrt(max(px,tan(uFov*0.5)*0.004))*12.,gr=hq?0.006:0.,j=hq?ldSample(4).y:0.5;
     vec3 L=vec3(0),li=vec3(0);float T=1.,Tt=0.,s0=-1.,b0=0.,n0=0.,tp=t0,t=t0+(hq?dm*j:0.);float tn=0.;
     for(int i=ZERO;i<N;i++){
-      vec3 p=ro+rd*t;float hf=clamp((p.y-uCloudHeight)/uCloudThick,0.,1.),b=cloudBody(p.xz,hf)-max((t-t0)*0.00025-1.6,0.),s=b+A,dt=t-tp;if(!hq)dm=min(max(k1*sqrt(t+300.),12.)*(1.+2.*float(i*i)/float(N*N)),uCloudThick*0.08);
+      vec3 p=ro+rd*t;float hf=clamp((p.y-uCloudHeight)/uCloudThick,0.,1.),b=cloudBody(p.xz,hf)-max((t-t0)*0.00025-1.6,0.),s=b+A,dt=t-tp;if(!hq)dm=min(max(k1*sqrt(t+300.),12.)*(1.+5.*float(i*i)/float(N*N)),uCloudThick*0.08);
       /* (b: clouds thin out over the last 2.6 km of the march, so its end does not cut one) */
       float lod=log2(max(max(t*px,hq?0.:dm*0.12)/(11.*uCloudSize),1e-3)),fp=t*px/uCloudSize;gNear=1.-smoothstep(1.,3.2,fp);gNearL=max(log2(max(fp,1e-3)),0.);
       float ww=w*(1.-0.5*gNear)+(hq?0.:0.2*g*dm*min(t*0.001,1.));   /* (seen from close by, the edge is sharper too) */
-      if(s>0.&&(b<ww+A||hf<0.12))s=cloudField(p,b,hf,max(lod,0.),lod<1.5)+(ww-w)*0.5;else if(s<=0.)s=min(s,-0.001);else gBil=0.;   /* (wider edges keep their middle in place) */
+      if(s>0.&&(b<ww+A||hf<0.12))s=cloudField(p,b,hf,max(lod,0.),lod<1.5)+(ww-w)*0.5;else if(s<=0.)s=min(s,-0.001);else{s=b;gBil=gFin=0.;}   /* (wider edges keep their middle in place) */
       if(tn<=0.&&s0<0.&&s>0.&&dt>0.5*dm){tn=t;t=tp+dt*s0/(s0-s);continue;}   /* first contact: look where the line says the surface is, then go on */
       if(max(s,s0)>0.){
         float a0=max(s0,0.),a1=max(s,0.),I0=a0<ww?a0*a0/(2.*ww):a0-0.5*ww,I1=a1<ww?a1*a1/(2.*ww):a1-0.5*ww;
@@ -915,8 +915,9 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
           L+=v*li;Tt+=v*tl;T*=a;if(T<TC)break;}}
       if(t>=t1)break;
       s0=s;b0=b;n0=gBil;tp=t;if(tn>t){t=tn;continue;}tn=0.;
-      /* the shortest step that still gets there in time: relaxed near a cloud and near the eye, stricter as steps run out */
-      float fi=float(i)/float(N);t=min(t+max(max((hq?-0.8:-1.3)*s/g,dm+gr*(t-t0)),(hq?mix(0.2,0.9,clamp(-8.*s,0.,1.)):min(0.08+0.8*smoothstep(0.08,0.35,-s),0.9))*(t1-t)/float(N-i)*clamp(t*0.0007+fi*fi,0.1,1.)),t1);}
+      /* (the slab's lid, hf^8, is far steeper than g: left out, or a ray from above leaps right through the tops)
+         the shortest step that still gets there in time: relaxed near a cloud and near the eye, stricter as steps run out */
+      float fi=float(i)/float(N);t=min(t+max(max((hq?-0.8:-1.3)*(s+0.75*pow(hf,8.))/g,dm+gr*(t-t0)),(hq?mix(0.2,0.9,clamp(-8.*s,0.,1.)):min(0.08+0.8*smoothstep(0.08,0.35,-s),0.9))*(t1-t)/float(N-i)*clamp(t*0.0007+fi*fi,0.1,1.)),t1);}
     float al=1.-T;if(al<0.001)return vec4(0);
     if(T<TC)al=1.;
     vec3 c=L/(1.-T);Tt/=1.-T;c=mix(c,sky(vec3(rd.x,max(rd.y,0.)*0.5,rd.z),false),1.-exp(-Tt*uHaze*0.00007));
