@@ -44,7 +44,11 @@ export async function openSky(file,o={}){
     s=s.replace('#if defined(PICK)\nvoid main(){',`#if defined(SKYTEST)
 void main(){ZERO=min(uFrame,0);gIgnore=-1;vec2 FC=gl_FragCoord.xy+uTileOff;gSeed=(uint(FC.x+64.)*1973u+uint(FC.y+64.)*9277u+uint(uFrame)*26699u)|1u;rnd();rnd();
   vec2 uv=(2.*(floor(FC)+(HQ?ldSample(0):vec2(0.5)))-uRes)/uRes.y;vec3 ro=uCamPos,rd=normalize(uCamMat*vec3(uv*tan(uFov*0.5),1.));
-  vec3 col=sky(rd,true);vec4 fg=fogParams(ro,rd,1e9,HQ);vec4 cl=clouds(ro,rd,rd.y<-0.02&&ro.y<uCloudHeight?0.:1e9);col=((col*fg.w+fg.xyz)*(1.-cl.a)+cl.rgb*cl.a);
+  vec3 col=sky(rd,true);
+#ifdef CIRRUS
+  {vec4 ci=cirrus(ro,rd,1e9);col=mix(col,ci.rgb,ci.a);}
+#endif
+  vec4 fg=fogParams(ro,rd,1e9,HQ);vec4 cl=clouds(ro,rd,rd.y<-0.02&&ro.y<uCloudHeight?0.:1e9);col=((col*fg.w+fg.xyz)*(1.-cl.a)+cl.rgb*cl.a);
   if(!(col.x==col.x&&col.y==col.y&&col.z==col.z))col=vec3(-1.);fragColor=vec4(mix(texelFetch(uPrev,ivec2(gl_FragCoord.xy),0).rgb,min(col,vec3(40.)),uBlend),cl.a);}
 #elif defined(PICK)
 void main(){`);

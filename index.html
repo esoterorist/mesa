@@ -263,6 +263,8 @@ body.noui #bar,body.noui #panel,body.noui #dots,body.noui #ring,body.noui #gizmo
       Inigo Quilez, "Soft shadows in raymarched SDFs", "Sphere - soft shadow" and "Sphere ambient occlusion" (iquilezles.org, MIT);
       closest approach triangulated between march steps after Sebastian Aaltonen (Claybook, GDC 2018). The closed-form
       silhouettes of ellipsoid, box and cylinder are our own derivation.
+  - High cirrus (v18): own code. Stretched, domain-warped noise on a curved shell (warping after Inigo Quilez, "Domain
+      warping"), octaves faded by pixel footprint (his "Filtering procedural textures"), Henyey-Greenstein forward glow.
   - Live-frame reprojection (v13): checkerboard rendering (El Mansouri, "Rendering Rainbow Six Siege", GDC 2016) and
       reprojection of the previous frame by depth with neighbourhood colour clamping (Karis, "High Quality Temporal
       Supersampling", SIGGRAPH 2014). Own code.
@@ -316,7 +318,7 @@ uniform vec2 uRes;uniform int uFrame;uniform float uBlend;uniform sampler2D uPre
 uniform vec3 uCamPos;uniform mat3 uCamMat;uniform float uFov,uAperture,uFocus;uniform int uQuality;
 uniform vec3 uSunDir,uSunCol,uDiscCol;uniform float uDiscSize,uSunLvl,uNight;
 uniform vec3 uZenith,uHorizon;uniform float uCloudCover,uCloudSize,uCloudHeight,uCloudSoft,uCloudDark,uCloudThick;uniform int uCloudVol;
-uniform float uHaze,uFogDensity,uFogHeight,uShafts,uStars;uniform vec3 uFogCol;
+uniform float uCirrus;uniform float uHaze,uFogDensity,uFogHeight,uShafts,uStars;uniform vec3 uFogCol;
 uniform float uTHeight,uTScale,uTGain,uTErode,uTRidge,uTTerrace,uTStep;uniform int uTOct;uniform vec2 uTSeed;
 uniform vec4 uGully;uniform vec2 uGullyAlt;
 uniform vec3 uCLow,uCRock,uCRock2,uCSnow;uniform float uSnowLine,uGrass;
@@ -770,6 +772,42 @@ vec3 sky(vec3 rd,bool disc){
   if(uStars>0.&&uNight>0.){vec3 q=rd*420.;float h=hash3(floor(q));float st=smoothstep(0.9965,1.,h);col+=vec3(st)*uStars*uNight*3.*smoothstep(0.,0.12,y);}
   return col;
 }
+/* v18 high cirrus: one thin ice sheet 8 km up on a gently curved shell, so it runs down to the horizon without an edge. Pure 2D and no
+   randomness: moving and still frames are the same code. Each streak octave fades to its mean when it gets finer than the pixel. */
+#define CIRRUS
+float cirrusOct(vec2 q,vec2 f,vec2 fp){float k=1.-smoothstep(0.3,0.8,max(fp.x*f.x,fp.y*f.y));return k>0.?noised(q*f).x*k:0.;}
+vec4 cirrus(vec3 ro,vec3 rd,float tEnd){
+  const float R=2e6,H=8000.;
+  if(uCirrus<=0.||rd.y<-0.03||ro.y>H-200.)return vec4(0);
+  float b=(R+ro.y)*rd.y,c=(H-ro.y)*(2.*R+H+ro.y),sq=sqrt(b*b+c),t=b>0.?c/(b+sq):sq-b;   /* (this form keeps its digits in floats) */
+  if(t>tEnd)return vec4(0);
+  const mat2 W=mat2(0.82,0.57,-0.57,0.82);vec2 q=W*(ro.xz+rd.xz*t)*0.001;   /* km; x along the wind */
+  /* pixel footprint on the sheet, per wind axis: stretched along the view direction where the sheet is seen at a slant */
+  vec2 r=W*normalize(rd.xz+vec2(1e-5));float si=sq/(R+H);vec2 fp=t*0.001*(2.*tan(uFov*0.5)/uRes.y)*sqrt(1.+r*r*(1./(si*si)-1.));
+  /* wind that bends (broad) and hooks (changes mostly along the streak, so the lines curve without folding into marble) */
+  float w=noised(q*0.045+vec2(3.1,7.7)).x;
+  float m=noised(q*vec2(0.085,0.08)+vec2(11.3,2.9)).x;
+  float patchy=0.85*m+0.6*w;
+  vec2 s=vec2(q.x,q.y+w*5.+m*1.5+m*m*1.2);
+  /* fraying: small ragged eddies that pull the fibres out of line, so they are ice and not ruled lines */
+  float fr=cirrusOct(s+vec2(6.4,9.2),vec2(0.75,1.3),fp);
+  s.y+=fr*0.14;
+  /* a soft body, combed by two sets of fine fibres that trail off it at a slight angle */
+  float s1=cirrusOct(s+vec2(4.2,1.3),vec2(0.13,0.75),fp);
+  vec2 s2q=vec2(s.x,s.y+s1*0.16+0.1*s.x);float s2=cirrusOct(s2q+vec2(8.6,3.1),vec2(0.36,2.3),fp);
+  float s3=cirrusOct(vec2(s.x+fr*0.35,s2q.y+s2*0.07-0.04*s.x),vec2(1.5,9.0),fp);
+  float body=clamp(0.34+0.8*s1+0.25*s2,0.,1.);
+  float fib=max(0.7+0.6*s2+0.55*s3+0.3*fr,0.);
+  float mask=smoothstep(0.35-0.9*uCirrus,0.95-0.75*uCirrus,patchy);
+  float veil=smoothstep(-0.4,0.8,w*0.6+patchy*0.8)*max(0.75+0.4*s1+0.4*s2+0.35*s3+0.3*fr,0.)*0.2*uCirrus;
+  float d=mask*body*body*fib*fib*(0.9+0.5*m)+veil;
+  float al=(1.-exp(-d*0.85))*0.78;
+  /* ice: lit by the sun, with a strong forward glow; 8 km up it keeps its sun longer than the ground does */
+  float low=(1.-smoothstep(0.,0.25,uSunDir.y))*(1.-uNight);
+  vec3 col=uSunCol*(0.5+0.07*hg(dot(rd,uSunDir),0.7))*(1.+0.7*low)+ambient()*0.55;
+  col=mix(col,uHorizon,1.-exp(-t*uHaze*0.000014));
+  return vec4(col,al*exp(-t*0.000007)*smoothstep(-0.01,0.07,rd.y));
+}
 vec4 clouds(vec3 ro,vec3 rd,float tEnd){
   if(uCloudCover<0.01||abs(rd.y)<1e-4)return vec4(0);
   vec3 skyA=ambient();
@@ -1151,7 +1189,7 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
     vec3 fc=vec3(0);
     if(hw<0.99){
       vec3 alb,n=vec3(0,1,0);float vis=1.;
-      if(kd==3||kd==2){vec3 sd=rd;if(kd==2)sd.y=-sd.y;fc=sky(sd,false);
+      if(kd==3||kd==2){vec3 sd=rd;if(kd==2)sd.y=-sd.y;fc=sky(sd,false);vec4 ci=cirrus(ro,sd,1e9);fc=mix(fc,ci.rgb,ci.a);
         if(uCloudCover>0.01&&sd.y>0.01){   /* the cloud layer from 3 octaves; light from the noise's own slope */
           vec2 cq=(q.xz)*0.0011/uCloudSize+vec2(5.3,1.7);if(kd==2)cq+=sd.xz*(uCloudHeight/sd.y)*0.0011/uCloudSize;
           vec3 f=vec3(0);float b=0.5,fq=w*th*0.0011/uCloudSize,lost=0.;for(int i=ZERO;i<3;i++){float at=sat?exp(-6.*fq*fq):1.;f+=b*at*noised(cq);lost+=b*(1.-at);cq=M2*cq*2.02;b*=0.5;fq*=2.02;}
@@ -1337,7 +1375,7 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
         }else{sunny=false;if(u<pr)nthr/=pr;else nthr=vec3(0);}
         if(ray)cont=nthr.x+nthr.y+nthr.z>0.;else{rthr=nthr;rrough=m.rough;}
       }
-    }else{tEnd=1e9;col=sky(rd,sunny);}
+    }else{tEnd=1e9;col=sky(rd,sunny);vec4 ci=cirrus(ro,rd,tEnd);col=mix(col,ci.rgb,ci.a);}
     if(rthr.x+rthr.y+rthr.z>0.)col+=rthr*liveRefl(nro,nrd,rrough);
     if(prim&&uLightCount>0)col+=lightGlow(ro,rd,tEnd);
     if(!prim)col=min(col,vec3(gSoft>0.03?4.:10.));
@@ -1818,14 +1856,14 @@ const PALETTES={
  alien:{low:'#3fa58f',rock:'#5a3f7a',rock2:'#a66bbf',snow:'#e6f7ff',snowLine:.5,grass:.7},
  volcanic:{low:'#2a2a2a',rock:'#1c1a1a',rock2:'#4a3530',snow:'#d8d8d8',snowLine:.55,grass:.5}};
 const SKY_PRESETS=[
- {n:'Clear day',sun:{az:150,el:48,intensity:2.8,color:'#fff6ea'},sky:{zenith:'#2a62c4',horizon:'#bcd3ec',cloudCover:.38,cloudSize:1,cloudHeight:1000,cloudSoft:.3,cloudDark:.2,cloudVol:true,cloudThick:500,haze:.8,fogDensity:.15,fogHeight:50,fogColor:'#cfdbe8',shafts:.3,stars:0}},
- {n:'Golden hour',sun:{az:235,el:7,intensity:3,color:'#ffe2b8'},sky:{zenith:'#36589a',horizon:'#f0b483',cloudCover:.42,cloudSize:1.2,cloudHeight:950,cloudSoft:.35,cloudDark:.3,cloudVol:true,cloudThick:420,haze:1.3,fogDensity:.45,fogHeight:40,fogColor:'#e8bf98',shafts:.8,stars:0}},
- {n:'Bryce surreal',sun:{az:200,el:24,intensity:2.6,color:'#fff0f5'},sky:{zenith:'#1d2770',horizon:'#e889b5',cloudCover:.55,cloudSize:1.7,cloudHeight:850,cloudSoft:.15,cloudDark:.15,cloudVol:false,cloudThick:450,haze:1,fogDensity:.3,fogHeight:35,fogColor:'#c49bd6',shafts:.4,stars:.3}},
- {n:'Alpine haze',sun:{az:120,el:33,intensity:2.7,color:'#fffaf0'},sky:{zenith:'#4a7cba',horizon:'#e2eaf1',cloudCover:.15,cloudSize:.8,cloudHeight:1100,cloudSoft:.5,cloudDark:.1,cloudVol:false,cloudThick:450,haze:2.4,fogDensity:.9,fogHeight:70,fogColor:'#e4ebf2',shafts:.5,stars:0}},
- {n:'Storm',sun:{az:170,el:22,intensity:1.8,color:'#e8eef5'},sky:{zenith:'#3a4350',horizon:'#8b939b',cloudCover:.82,cloudSize:1.4,cloudHeight:700,cloudSoft:.4,cloudDark:.75,cloudVol:true,cloudThick:900,haze:1.6,fogDensity:.7,fogHeight:60,fogColor:'#9aa2aa',shafts:.9,stars:0}},
- {n:'Sunset fire',sun:{az:260,el:1.5,intensity:3.4,color:'#ffd0a0'},sky:{zenith:'#22224a',horizon:'#ff6c3f',cloudCover:.5,cloudSize:1.1,cloudHeight:900,cloudSoft:.25,cloudDark:.35,cloudVol:false,cloudThick:450,haze:1.1,fogDensity:.4,fogHeight:30,fogColor:'#d9805a',shafts:.7,stars:.2}},
- {n:'Moonlit',sun:{az:30,el:-14,intensity:2.6,color:'#ffffff'},sky:{zenith:'#03060f',horizon:'#13203a',cloudCover:.3,cloudSize:1,cloudHeight:900,cloudSoft:.4,cloudDark:.4,cloudVol:false,cloudThick:450,haze:.8,fogDensity:.5,fogHeight:40,fogColor:'#5a6a8a',shafts:.3,stars:1}},
- {n:'Fog valley',sun:{az:140,el:14,intensity:2.9,color:'#fff4e2'},sky:{zenith:'#5f87c0',horizon:'#e2e7ec',cloudCover:.1,cloudSize:1,cloudHeight:1200,cloudSoft:.5,cloudDark:.1,cloudVol:false,cloudThick:450,haze:1,fogDensity:3,fogHeight:22,fogColor:'#eef1f4',shafts:1,stars:0}}];
+ {n:'Clear day',sun:{az:150,el:48,intensity:2.8,color:'#fff6ea'},sky:{zenith:'#2a62c4',horizon:'#bcd3ec',cloudCover:.38,cloudSize:1,cloudHeight:1000,cloudSoft:.3,cloudDark:.2,cloudVol:true,cloudThick:500,haze:.8,fogDensity:.15,fogHeight:50,fogColor:'#cfdbe8',shafts:.3,stars:0,cirrus:.4}},
+ {n:'Golden hour',sun:{az:235,el:7,intensity:3,color:'#ffe2b8'},sky:{zenith:'#36589a',horizon:'#f0b483',cloudCover:.42,cloudSize:1.2,cloudHeight:950,cloudSoft:.35,cloudDark:.3,cloudVol:true,cloudThick:420,haze:1.3,fogDensity:.45,fogHeight:40,fogColor:'#e8bf98',shafts:.8,stars:0,cirrus:.5}},
+ {n:'Bryce surreal',sun:{az:200,el:24,intensity:2.6,color:'#fff0f5'},sky:{zenith:'#1d2770',horizon:'#e889b5',cloudCover:.55,cloudSize:1.7,cloudHeight:850,cloudSoft:.15,cloudDark:.15,cloudVol:false,cloudThick:450,haze:1,fogDensity:.3,fogHeight:35,fogColor:'#c49bd6',shafts:.4,stars:.3,cirrus:.3}},
+ {n:'Alpine haze',sun:{az:120,el:33,intensity:2.7,color:'#fffaf0'},sky:{zenith:'#4a7cba',horizon:'#e2eaf1',cloudCover:.15,cloudSize:.8,cloudHeight:1100,cloudSoft:.5,cloudDark:.1,cloudVol:false,cloudThick:450,haze:2.4,fogDensity:.9,fogHeight:70,fogColor:'#e4ebf2',shafts:.5,stars:0,cirrus:.25}},
+ {n:'Storm',sun:{az:170,el:22,intensity:1.8,color:'#e8eef5'},sky:{zenith:'#3a4350',horizon:'#8b939b',cloudCover:.82,cloudSize:1.4,cloudHeight:700,cloudSoft:.4,cloudDark:.75,cloudVol:true,cloudThick:900,haze:1.6,fogDensity:.7,fogHeight:60,fogColor:'#9aa2aa',shafts:.9,stars:0,cirrus:0}},
+ {n:'Sunset fire',sun:{az:260,el:1.5,intensity:3.4,color:'#ffd0a0'},sky:{zenith:'#22224a',horizon:'#ff6c3f',cloudCover:.5,cloudSize:1.1,cloudHeight:900,cloudSoft:.25,cloudDark:.35,cloudVol:false,cloudThick:450,haze:1.1,fogDensity:.4,fogHeight:30,fogColor:'#d9805a',shafts:.7,stars:.2,cirrus:.7}},
+ {n:'Moonlit',sun:{az:30,el:-14,intensity:2.6,color:'#ffffff'},sky:{zenith:'#03060f',horizon:'#13203a',cloudCover:.3,cloudSize:1,cloudHeight:900,cloudSoft:.4,cloudDark:.4,cloudVol:false,cloudThick:450,haze:.8,fogDensity:.5,fogHeight:40,fogColor:'#5a6a8a',shafts:.3,stars:1,cirrus:.25}},
+ {n:'Fog valley',sun:{az:140,el:14,intensity:2.9,color:'#fff4e2'},sky:{zenith:'#5f87c0',horizon:'#e2e7ec',cloudCover:.1,cloudSize:1,cloudHeight:1200,cloudSoft:.5,cloudDark:.1,cloudVol:false,cloudThick:450,haze:1,fogDensity:3,fogHeight:22,fogColor:'#eef1f4',shafts:1,stars:0,cirrus:0}}];
 const TERRAIN_PRESETS=[
  {n:'Alps',t:{height:240,size:300,rough:.5,oct:9,erode:.9,ridge:0,terrace:0,gully:.6,gullySize:.4,gullyDetail:1.5,...PALETTES.alpine},w:{on:true,level:-30}},
  {n:'Red mesas',t:{height:150,size:340,rough:.47,oct:8,erode:.35,ridge:0,terrace:.9,gully:0,gullySize:.2,gullyDetail:1.5,...PALETTES.desert},w:{on:false,level:-40}},
@@ -1840,7 +1878,7 @@ let uidN=10;
 function defaultState(){return {
   v:1,
   sun:{az:292,el:14,intensity:3.3,color:'#ffe9d0',size:.6},
-  sky:{zenith:'#2a5cb8',horizon:'#e9d6c2',cloudCover:.4,cloudSize:1.1,cloudHeight:950,cloudSoft:.3,cloudDark:.3,cloudVol:false,cloudThick:450,haze:.8,fogDensity:.35,fogHeight:40,fogColor:'#cdd6e2',shafts:.7,stars:0},
+  sky:{zenith:'#2a5cb8',horizon:'#e9d6c2',cloudCover:.4,cloudSize:1.1,cloudHeight:950,cloudSoft:.3,cloudDark:.3,cloudVol:false,cloudThick:450,haze:.8,fogDensity:.35,fogHeight:40,fogColor:'#cdd6e2',shafts:.7,stars:0,cirrus:.35},
   terrain:{height:240,size:300,rough:.5,oct:8,erode:.9,ridge:0,terrace:0,gully:0,gullySize:.35,gullyDetail:1.5,seed:[3.1,7.4],...PALETTES.alpine},
   water:{on:true,level:-30,color:'#1d4b5e',waves:1,clarity:.5},
   objects:[],
@@ -1968,7 +2006,7 @@ function setUniforms(p,o){
   gl.uniform1f(U(p,'uCloudSoft'),K.cloudSoft);gl.uniform1f(U(p,'uCloudDark'),K.cloudDark);gl.uniform1f(U(p,'uHaze'),K.haze);
   gl.uniform1i(U(p,'uCloudVol'),K.cloudVol?1:0);gl.uniform1f(U(p,'uCloudThick'),K.cloudThick);
   gl.uniform1f(U(p,'uFogDensity'),K.fogDensity);gl.uniform1f(U(p,'uFogHeight'),K.fogHeight);gl.uniform3fv(U(p,'uFogCol'),hex2lin(K.fogColor));
-  gl.uniform1f(U(p,'uShafts'),K.shafts);gl.uniform1f(U(p,'uStars'),K.stars);
+  gl.uniform1f(U(p,'uShafts'),K.shafts);gl.uniform1f(U(p,'uStars'),K.stars);gl.uniform1f(U(p,'uCirrus'),K.cirrus||0);
   gl.uniform1f(U(p,'uTHeight'),T.height);gl.uniform1f(U(p,'uTScale'),1/T.size);gl.uniform1f(U(p,'uTGain'),T.rough);gl.uniform1f(U(p,'uTErode'),T.erode);
   gl.uniform1f(U(p,'uTRidge'),T.ridge);gl.uniform1f(U(p,'uTTerrace'),T.terrace);gl.uniform1i(U(p,'uTOct'),T.oct);gl.uniform2fv(U(p,'uTSeed'),T.seed);
   const G=gullyParams();gl.uniform4f(U(p,'uGully'),T.gully>0?G.A:0,G.f,G.detail,G.mk);gl.uniform2f(U(p,'uGullyAlt'),G.lo,G.hi);
@@ -2771,7 +2809,7 @@ function saveNow(){try{localStorage.setItem('mesa.scene',JSON.stringify({...S,ui
   if(hmapVersion!==hmapSavedVersion){localStorage.setItem('mesa.hmap',hmapMax>0||hmap.some(v=>v!==0)?f32ToB64(hmap):'');hmapSavedVersion=hmapVersion}}catch(e){}}
 function scheduleSave(withH){if(withH)hmapVersion++;clearTimeout(saveTimer);saveTimer=setTimeout(saveNow,800)}
 function loadSaved(){try{const s=localStorage.getItem('mesa.scene');if(!s)return false;const o=JSON.parse(s);if(o.v!==1)return false;const d=defaultState();
-  S={...d,...o,sun:{...d.sun,...o.sun},sky:{...d.sky,...o.sky},terrain:{...d.terrain,...o.terrain},water:{...d.water,...o.water},cam:{...d.cam,...o.cam},render:{...d.render,...o.render},brush:{...d.brush,...o.brush,mode:'off'},dots:{...d.dots,...o.dots}};
+  S={...d,...o,sun:{...d.sun,...o.sun},sky:{...d.sky,cirrus:0,...o.sky},terrain:{...d.terrain,...o.terrain},water:{...d.water,...o.water},cam:{...d.cam,...o.cam},render:{...d.render,...o.render},brush:{...d.brush,...o.brush,mode:'off'},dots:{...d.dots,...o.dots}};
   uidN=o.uidN||100;const h=localStorage.getItem('mesa.hmap');if(h){const a=b64ToF32(h);if(a.length===HM*HM){hmap=a;uploadHmap()}}return true}catch(e){return false}}
 
 /* ---------------- UI helpers ---------------- */
@@ -2823,7 +2861,7 @@ function presetGrid(list,apply,keyPrefix){
   });
   return g;
 }
-const applySky=p=>{S.sun={...S.sun,...p.sun};S.sky={...S.sky,...p.sky}};
+const applySky=p=>{S.sun={...S.sun,...p.sun};S.sky={...S.sky,cirrus:0,...p.sky}};
 const applyTerrain=p=>{S.terrain={...S.terrain,...p.t};S.water={...S.water,...p.w}};
 
 function buildSky(b){
@@ -2840,6 +2878,7 @@ function buildSky(b){
     slider('Size',()=>S.sky.cloudSize,v=>S.sky.cloudSize=v,.3,4,.05),
     slider('Softness',()=>S.sky.cloudSoft,v=>S.sky.cloudSoft=v,0,1,.01),
     S.sky.cloudVol?slider('Thickness',()=>S.sky.cloudThick,v=>S.sky.cloudThick=v,100,2000,10,v=>Math.round(v)+' m'):null,
+    slider('High cirrus',()=>S.sky.cirrus,v=>S.sky.cirrus=v,0,1,.01),
     more(slider('Altitude',()=>S.sky.cloudHeight,v=>S.sky.cloudHeight=v,200,4000,10),slider('Darkness',()=>S.sky.cloudDark,v=>S.sky.cloudDark=v,0,1,.01))));
   b.append(section('Atmosphere',
     slider('Fog',()=>S.sky.fogDensity,v=>S.sky.fogDensity=v,0,6,.01),
@@ -3149,7 +3188,7 @@ function buildHelp(b){
 function randomSky(){const base=pickOne(SKY_PRESETS);applySky(base);const h=rand(190,240);
   S.sun.az=rand(0,360);S.sun.el=pickOne([rand(1,10),rand(8,40),rand(30,70)]);
   if(Math.random()<.35){S.sky.zenith=hsl(rand(200,290),rand(40,70),rand(18,40));S.sky.horizon=hsl(pickOne([rand(10,45),rand(300,350),h]),rand(40,85),rand(60,80));}
-  S.sky.cloudCover=rand(0,.8);S.sky.cloudSize=rand(.5,2.5);S.sky.cloudSoft=rand(0,.7);S.sky.fogDensity=Math.random()<.5?rand(0,.6):rand(.6,3);S.sky.fogHeight=rand(15,120);S.sky.haze=rand(.3,2.5);
+  S.sky.cloudCover=rand(0,.8);S.sky.cloudSize=rand(.5,2.5);S.sky.cloudSoft=rand(0,.7);S.sky.fogDensity=Math.random()<.5?rand(0,.6):rand(.6,3);S.sky.fogHeight=rand(15,120);S.sky.haze=rand(.3,2.5);S.sky.cirrus=Math.random()<.35?0:rand(.15,.8);
   changed();commit();if(lab==='sky')openLab('sky',true);toast('New sky — Undo if you liked the old one')}
 function randomTerrain(){const base=pickOne(TERRAIN_PRESETS);applyTerrain(base);const T=S.terrain;T.seed=[rand(0,20),rand(0,20)];T.height*=rand(.7,1.3);T.size*=rand(.75,1.3);T.erode=clamp(T.erode+rand(-.3,.3),0,3);
   if(T.gully>0)T.gully=clamp(T.gully+rand(-.25,.3),0,1.5);
@@ -3169,7 +3208,7 @@ function saveDot(kind,i){
   S.dots[kind][i]=entry;buildDots();scheduleSave();toast(kind==='cams'?'View saved':'Mood saved');
   thumbQueue.unshift(()=>{entry.img=renderThumb(56,56,()=>({fn:()=>{}}),2);buildDots();scheduleSave()});
 }
-function recallDot(kind,i){const v=S.dots[kind][i];if(kind==='cams')animateCamTo({...S.cam,...v.cam});else{S.sun={...S.sun,...v.sun};S.sky={...S.sky,...v.sky};changed();commit();if(lab==='sky')openLab('sky',true)}}
+function recallDot(kind,i){const v=S.dots[kind][i];if(kind==='cams')animateCamTo({...S.cam,...v.cam});else{S.sun={...S.sun,...v.sun};S.sky={...S.sky,cirrus:0,...v.sky};changed();commit();if(lab==='sky')openLab('sky',true)}}
 
 /* ---------------- gizmo, ring ---------------- */
 function updateGizmo(){const g=$('#gizmo');const o=selected();
@@ -3384,7 +3423,7 @@ async function copyScene(){const data=JSON.stringify({mesa:1,scene:{...S,uidN},h
   try{await navigator.clipboard.writeText(data);toast('Scene copied — paste it into a .json file to keep it')}catch(e){const ta=el('textarea',{readonly:''});ta.value=data;openModal(el('p',{text:'Copy this scene text:'}),ta,el('div',{class:'btnrow'},el('button',{class:'btn',text:'Close',onclick:closeModal})));ta.select()}}
 const fileIn=el('input',{type:'file',accept:'.json,application/json,text/plain',style:'display:none'});document.body.append(fileIn);
 fileIn.addEventListener('change',async()=>{const f=fileIn.files[0];if(!f)return;try{const o=JSON.parse(await f.text());if(!o.scene)throw 0;pendingHmap=hmap.slice();
-  const d=defaultState();S={...d,...o.scene,sun:{...d.sun,...o.scene.sun},water:{...d.water,...o.scene.water},cam:{...d.cam,...o.scene.cam},erode:{...d.erode,...o.scene.erode},sky:{...d.sky,...o.scene.sky},terrain:{...d.terrain,...o.scene.terrain},render:{...d.render,...o.scene.render},brush:{...d.brush},dots:{...d.dots,...o.scene.dots}};uidN=o.scene.uidN||200;hmap=o.hmap?b64ToF32(o.hmap):new Float32Array(HM*HM);uploadHmap();repack();markDirty();commit();buildDots();if(lab)openLab(lab);toast('Scene opened')}catch(e){toast("That file isn't a Mesa scene")}fileIn.value=''});
+  const d=defaultState();S={...d,...o.scene,sun:{...d.sun,...o.scene.sun},water:{...d.water,...o.scene.water},cam:{...d.cam,...o.scene.cam},erode:{...d.erode,...o.scene.erode},sky:{...d.sky,cirrus:0,...o.scene.sky},terrain:{...d.terrain,...o.scene.terrain},render:{...d.render,...o.scene.render},brush:{...d.brush},dots:{...d.dots,...o.scene.dots}};uidN=o.scene.uidN||200;hmap=o.hmap?b64ToF32(o.hmap):new Float32Array(HM*HM);uploadHmap();repack();markDirty();commit();buildDots();if(lab)openLab(lab);toast('Scene opened')}catch(e){toast("That file isn't a Mesa scene")}fileIn.value=''});
 function newScene(){pendingHmap=hmap.slice();const dots=S.dots,render=S.render;S=defaultState();S.dots=dots;S.render=render;hmap=new Float32Array(HM*HM);uploadHmap();seedScene();repack();markDirty();commit();if(lab)openLab(lab);toast('Fresh world')}
 
 /* ---------------- create palette ---------------- */
