@@ -232,6 +232,9 @@ body.noui #bar,body.noui #panel,body.noui #dots,body.noui #ring,body.noui #gizmo
   - Cloud noise volumes (v18): own code. Perlin noise (Perlin 1985, 2002), cellular noise (Worley, SIGGRAPH 1996),
       Perlin-Worley and Worley fBm layout after Schneider, "The Real-Time Volumetric Cloudscapes of Horizon Zero Dawn"
       (SIGGRAPH 2015); ridged fBm after Musgrave (Texturing & Modeling); hash pcg3d (Jarzynski & Olano, above).
+  - Cloud shape (v18): own code, after the layout in Andrew Schneider's Nubis talks (SIGGRAPH 2015, 2017) and Hillaire 2016:
+      coverage x height profile, carved by Perlin-Worley billows, then by finer detail. The march uses the field as a
+      distance guide, as in sphere tracing (Hart 1996).
   - Cloud shadow map (v17): own code; a sun-projected map of the light that gets through the cloud slab (Beer's law),
       in the spirit of the cloud shadow maps in Hillaire 2016 (above); light shafts read a table of its
       averages along lines from the camera (cf. epipolar sampling, Engelhardt & Dachsbacher, I3D 2010).
@@ -847,21 +850,22 @@ vec3 cloudLight(vec3 p,float d,float ph,vec3 skyA,float lod){
   float hf=(p.y-uCloudHeight)/uCloudThick;
   return uSunCol*Tl*ph*0.8+skyA*(0.35+0.65*hf)*(1.-0.6*uCloudDark);}
 vec4 clouds(vec3 ro,vec3 rd,float tEnd){
-  if(uCloudCover<0.01||abs(rd.y)<1e-4)return vec4(0);
+  if(uCloudCover<0.01)return vec4(0);
   vec3 skyA=ambient();
   if(uCloudVol==1){
     /* march the slab. The field s says how far away the cloud is (it changes by at most about g per metre), so steps are long in clear
        air and short at the surface. Between two samples s is taken as a straight line and the density under it is integrated
        exactly, from where the line enters the cloud: few steps, and no slices. */
-    float ta=(uCloudHeight-ro.y)/rd.y,tb=(uCloudHeight+uCloudThick-ro.y)/rd.y;
+    float ry=abs(rd.y)<1e-4?1e-4:rd.y,ta=(uCloudHeight-ro.y)/ry,tb=(uCloudHeight+uCloudThick-ro.y)/ry;
     float t0=max(min(ta,tb),0.),t1=min(min(max(ta,tb),tEnd),t0+9000.);
     if(t1<=t0||t0>40000.)return vec4(0);
-    bool hq=HQ;float TC=hq?0.02:0.05;int N=hq?60:24;float mu=dot(rd,uSunDir);float ph=mix(hg(mu,0.6),hg(mu,-0.25),0.4);
+    bool hq=HQ;float TC=hq?0.02:0.05;int N=hq?60:t0>0.?24:34;float mu=dot(rd,uSunDir);float ph=mix(hg(mu,0.6),hg(mu,-0.25),0.4);
     float px=2.*tan(uFov*0.5)/uRes.y,sl=cloudSl(),w=cloudW(),A=CLOUD_A,g=0.0012*length(rd.xz)/uCloudSize+0.7*abs(rd.y)/uCloudThick;
     float dm=uCloudThick*(hq?0.025:0.035)*(0.7+min(t0*0.00025,3.)),gr=hq?0.006:0.012,j=hq?ldSample(4).y:0.5;
     vec3 L=vec3(0);float T=1.,Tt=0.,s0=-1.,tp=t0,t=t0+dm*j;float tn=0.;
     for(int i=ZERO;i<N;i++){
-      vec3 p=ro+rd*t;float hf=clamp((p.y-uCloudHeight)/uCloudThick,0.,1.),b=cloudBody(p.xz,hf),s=b+A,dt=t-tp;
+      vec3 p=ro+rd*t;float hf=clamp((p.y-uCloudHeight)/uCloudThick,0.,1.),b=cloudBody(p.xz,hf)-max((t-t0)*0.00025-1.6,0.),s=b+A,dt=t-tp;
+      /* (b: clouds thin out over the last 2.6 km of the march, so its end does not cut one) */
       float lod=log2(max(max(t*px,hq?0.:dt*0.12)/(11.*uCloudSize),1e-3)),ww=w+(hq?0.:0.35*g*(dm*min(t*0.001,1.)+gr*(t-t0)));
       if(s>0.)s=cloudField(p,b,hf,max(lod,0.),lod<1.5)+(ww-w)*0.5;else s=min(s,-0.001);   /* (wider edges keep their middle in place) */
       if(tn<=0.&&s0<0.&&s>0.&&dt>0.5*dm){tn=t;t=tp+dt*s0/(s0-s);continue;}   /* first contact: look where the line says the surface is, then go on */
@@ -874,12 +878,13 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
       if(t>=t1)break;
       s0=s;tp=t;if(tn>t){t=tn;continue;}tn=0.;
       /* the shortest step that still gets there in time: relaxed near a cloud and near the eye, stricter as steps run out */
-      float fi=float(i)/float(N);t=min(t+max(max(-0.8*s/g,dm+gr*(t-t0)),mix(0.3,0.9,clamp(-8.*s,0.,1.))*(t1-t)/float(N-i)*clamp(t*0.0007+fi*fi,0.1,1.)),t1);}
+      float fi=float(i)/float(N);t=min(t+max(max(-0.8*s/g,dm+gr*(t-t0)),mix(0.2,0.9,clamp(-8.*s,0.,1.))*(t1-t)/float(N-i)*clamp(t*0.0007+fi*fi,0.1,1.)),t1);}
     float al=1.-T;if(al<0.001)return vec4(0);
     if(T<TC)al=1.;
     vec3 c=L/(1.-T);Tt/=1.-T;c=mix(c,uHorizon,1.-exp(-Tt*uHaze*0.00007));
     return vec4(c,al*exp(-Tt*0.00003)*(1.-smoothstep(0.35,1.,Tt/40000.)));
   }
+  if(abs(rd.y)<1e-4)return vec4(0);
   float tc=(uCloudHeight-ro.y)/rd.y;if(tc<0.||tc>tEnd)return vec4(0);
   vec2 xz=ro.xz+rd.xz*tc;float raw=cloudRaw(xz,HQ?6:4);float c=cloudCov(raw);if(c<0.002)return vec4(0);
   vec2 sd=normalize(uSunDir.xz+vec2(1e-4));float raw2=cloudRaw(xz+sd*140.*uCloudSize,3)-cloudRaw(xz,3);
@@ -1503,7 +1508,7 @@ void main(){ZERO=min(uFrame,0);vec2 uv=gl_FragCoord.xy/uRes;
   if(uCloudVol==1){
     const int N=8;float tau=0.;
     /* a low sun crosses the slab almost lengthwise; the run is capped so cloud shadows keep a shape at sunset */
-    vec2 run=uSunDir.xz/sy;run*=min(1.,1.2/max(length(run),1e-3))*uCloudThick;
+    vec2 run=uSunDir.xz/sy;run*=min(1.,3.0/max(length(run),1e-3))*uCloudThick;
     float lod=clamp(log2(px/(11.*uCloudSize)),0.,3.);
     for(int i=ZERO;i<N;i++){float hf=(float(i)+0.5)/float(N);float a=float(i)*2.39996,r=sqrt(fract(float(i)*0.618+0.3))*R;
       vec2 x=uBakeDst.xy+(uv-0.5)*uBakeDst.z+run*hf+vec2(cos(a),sin(a))*r;
@@ -1865,7 +1870,7 @@ let thumbAcc=[null,null],thumbOut=null;
 const dummyTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,dummyTex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4));
 gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
 
-/* v18 cloud noise volumes (see FS_CNOISE): RG8, so no float extension is needed */
+/* v18 cloud noise volumes (see FS_CNOISE): RG8, so no float extension is needed. Nearest mip: half the cost of blending two, and the steps don't show */
 const CNV=[128,64].map(N=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_3D,t);gl.texStorage3D(gl.TEXTURE_3D,Math.log2(N)+1,gl.RG8,N,N,N);
   gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_NEAREST);gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
   for(const w of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T,gl.TEXTURE_WRAP_R])gl.texParameteri(gl.TEXTURE_3D,w,gl.REPEAT);return {t,N}}),

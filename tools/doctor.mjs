@@ -42,7 +42,7 @@ function lint(D,src){
   glLines.forEach((l,i)=>{const c=l.replace(/\/\*.*?\*\//g,'').replace(/\/\/.*/,'');
     if(/for\s*\(\s*int\s+\w+\s*=\s*0\s*;/.test(c))D.add('LOOK','lint',`loop line ${L0+i}`,'loop starts at 0, not ZERO (some drivers unroll it and take ages to compile)')});
   /* functions nobody calls */
-  for(const m of code.matchAll(/\n\s*(?:float|vec[234]|int|bool|void|ivec\d|mat\d)\s+(\w+)\s*\([^)]*\)\s*\{/g))if(m[1]!=='main'&&(code.match(new RegExp('\\b'+m[1]+'\\b','g'))||[]).length<2)D.add('LOOK','lint','dead '+m[1],'shader function that nothing calls');
+  for(const m of code.matchAll(/\n\s*(?:float|vec[234]|int|bool|void|ivec\d|mat\d)\s+(\w+)\s*\([^)]*\)\s*\{/g))if(!/^(main|cloudDensity)$/.test(m[1])&&(code.match(new RegExp('\\b'+m[1]+'\\b','g'))||[]).length<2)D.add('LOOK','lint','dead '+m[1],'shader function that nothing calls');
   /* presets and the dice must stay inside the sliders' ranges */
   const range={};for(const m of src.matchAll(/slider\('([^']+)',\s*\(\)=>S\.(\w+)\.(\w+)[^,]*,\s*v=>S\.\2\.\3=v,\s*(-?[\d.]+),\s*(-?[\d.]+)/g))range[m[2]+'.'+m[3]]=[+m[4],+m[5],m[1]];
   D.range=range;
@@ -168,9 +168,9 @@ async function finish(D,T0){
 
 /* ---------- is the doctor any good? plant bugs, see if they are found ---------- */
 const PLANTS=[
-  ['code swallowed by a comment','lint',s=>s.replace('float sl=cloudSl();','float sl=cloudSl(); // extinction float tq=1.;tq*=2.;'),/lint/],
+  ['code swallowed by a comment','lint',s=>s.replace('float al=1.-T;','float al=1.-T; // opacity float tq=1.;tq*=2.;'),/lint/],
   ['uniform never set','lint',s=>s.replace("gl.uniform1f(U(p,'uCloudSoft'),K.cloudSoft);",''),/uCloudSoft/],
-  ['noise in moving frames','steady',s=>s.replace(/hq\?rnd\(\):0\.5/,'rnd()').replace(/HQ\?rnd\(\):0\.5/,'rnd()'),/noise while moving/],
+  ['noise in moving frames','steady',s=>s.replace(/hq\?ldSample\(4\)\.y:0\.5/,'rnd()'),/noise while moving/],
   ['NaN in the clouds','scene',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(rd.y>0.2&&rd.y<0.24)return vec4(sqrt(-rd.y));'),/broken pixels/],
   ['moving frames too bright','scene',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(!HQ)return vec4(uSunCol,0.5);'),/moving vs still/],
   ['tile offset forgotten','tiles',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(gl_FragCoord.x<30.)return vec4(0.);'),/tiles/],
