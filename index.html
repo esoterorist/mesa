@@ -344,6 +344,8 @@ uniform sampler2D uCRay;
 /* v18 tiling cloud noise (units 8, 9; built by FS_CNOISE, every channel 0..1 with mean 0.5): uCN r = Perlin-Worley billows,
    g = finer inverted Worley (erosion); uCD r = billow detail, g = warped ridges (wisps). uCNOn = 0 until both are complete */
 uniform highp sampler3D uCN,uCD;uniform float uCNOn;
+/* v18 cloud coverage (unit 10): cloudRaw at 4 octaves over a wide window. uCRawL = window centre xz, 1/extent, 1 = valid */
+uniform sampler2D uCRaw;uniform vec4 uCRawL;
 /* v17 bounce-light map (unit 6): 4 nested layers of 1.2, 4.8, 19 and 77 km. Slices 0-3: rgb = sunlight returned by the land
    around (per unit of sun colour), a = share of the sky that is visible; 4-7: xy = lean of that sky, zw = lean of that light;
    8-11: rgb = sunlit ground colour, a = height below which the sun is blocked. uGiW = fade-in (0 = no map) */
@@ -729,18 +731,40 @@ float calcAO(vec3 p,vec3 n,int id){
 vec3 ambient(){return mix(uHorizon,uZenith,0.6)*0.9+0.01;}
 float cloudRaw(vec2 xz,int o){vec2 q=xz*0.0011/uCloudSize+vec2(5.3,1.7);return fbm2(q,o)*0.75+0.5;}
 float cloudCov(float raw){float thr=mix(0.95,0.15,uCloudCover);return smoothstep(thr,thr+mix(0.02,0.45,uCloudSoft),raw);}
-#ifndef NOSHADE
-// volumetric cloud density: the same 2D coverage field, given a flat base and a domed top, plus 3D detail
-float gCw=0.;   /* v17: extra softness of the density edge, as much as the field changes over one march step (moving frames: few steps, no slices) */
-float cloudDens(vec3 p,int o){
-  float hf=(p.y-uCloudHeight)/uCloudThick;if(hf<0.||hf>1.)return 0.;
-  float thr=mix(0.95,0.15,uCloudCover);float r=cloudRaw(p.xz,o);
-  if(o>3)r+=0.08*noise3(p*(0.0055/uCloudSize));
-  float s=r-thr-hf*hf*0.32-(1.-smoothstep(0.,0.12,hf))*0.1;
-  return clamp(s/(mix(0.03,0.35,uCloudSoft)+gCw),0.,1.);
-}
+#if !defined(NOSHADE)||defined(CLOUDMAP)
+/* ----- v18 volumetric cloud shape. One signed field s (> 0 inside), built from large to small: where the clouds are (cloudRaw's map),
+   minus a dome that costs more the higher you go (so small clouds stay low and only the big ones tower), pushed in and out by 3D
+   billows, then by fine detail. Density is s over the width of the edge. */
+/* coverage: one fetch inside the window, the noise itself outside, the same field in both, cross-faded */
+float cloudCR(vec2 xz){vec2 u=(xz-uCRawL.xy)*uCRawL.z;float m=max(abs(u.x),abs(u.y)),k=uCRawL.w*(1.-smoothstep(0.46,0.49,m)),r=0.;
+  if(k>0.)r=textureLod(uCRaw,u+0.5,0.).r;
+  if(k<1.)r=mix(cloudRaw(xz,4),r,k);
+  return r;}
+float cloudW(){return mix(0.008,0.36,uCloudSoft*uCloudSoft);}   /* width of the edge, in units of the field */
+#define CLOUD_A 0.15   /* the most that noise can add to the body */
+/* the large form alone; hf = height in the slab, 0..1. The half-density line stays where v17 had it at any softness */
+float cloudBody(vec2 xz,float hf){float h2=hf*hf,h4=h2*h2;
+  return cloudCR(xz)-mix(0.95,0.15,uCloudCover)-0.5*(mix(0.03,0.35,uCloudSoft)-cloudW())-0.3*h2-0.9*h4*h4;}
+/* a turned copy of the noise volume: a level cut through it never repeats, so its tiles can't be seen */
+const mat3 CLOUD_M=mat3(0.6572,0.5163,-0.5491,-0.7071,0.6533,-0.2706,0.2190,0.5661,0.7947);
+/* the body b plus noise. lod = mip level of the base volume (texel 11 m x size); fine: with the smallest detail */
+float cloudField(vec3 p,float b,float hf,float lod,bool fine){
+  float sc=pow(uCloudSize,0.7);vec3 q=CLOUD_M*p/(1500.*sc);
+  vec2 n=mix(vec2(0.5),textureLod(uCN,q,lod).rg,uCNOn)-0.5;
+  float up=smoothstep(0.02,0.35,hf);
+  float s=b+mix(0.6,1.,up)*0.2*n.x;
+  /* smaller billows grow on the cloud, not in the air around it (loose specks) */
+  float k=smoothstep(-0.08,0.02,s);s+=0.14*n.y*k*mix(0.7,1.,up);
+  if(fine){vec2 d=mix(vec2(0.5),textureLod(uCD,q*5.7+n.x*0.05,lod+0.8).rg,uCNOn)-0.5;
+    s+=k*mix(-0.06*d.y,0.075*d.x,up);}
+  /* the base: flat, a little ragged, soft over some tens of metres */
+  return min(s,cloudW()*(hf*uCloudThick*0.02-0.25+n.x*0.8));}
+/* density 0..1: the reference (stills and the tester), and a cheaper one for light and far samples */
+float cloudDen(vec3 p,float lod,bool fine){float hf=(p.y-uCloudHeight)/uCloudThick;if(hf<0.||hf>1.)return 0.;
+  float b=cloudBody(p.xz,hf);if(b<-CLOUD_A)return 0.;return clamp(cloudField(p,b,hf,lod,fine)/cloudW(),0.,1.);}
+float cloudDensity(vec3 p){return cloudDen(p,0.,true);}
 #endif
-float cloudSl(){return 0.016*(0.6+0.8*uCloudDark);}   // extinction per metre at full density
+float cloudSl(){return 0.048*(0.6+0.8*uCloudDark);}   // extinction per metre at full density
 #define CM_LOD 10.
 #if !defined(NOSHADE)||defined(GIRAD)
 /* v17: how much sunlight reaches p through the clouds, from the baked map: points on one sun ray share one texel, so the
@@ -814,29 +838,45 @@ vec4 cirrus(vec3 ro,vec3 rd,float tEnd){
   col=mix(col,uHorizon,1.-exp(-t*uHaze*0.000014));
   return vec4(col,al*exp(-t*0.000007)*smoothstep(-0.01,0.07,rd.y));
 }
+/* light that a bit of cloud at p sends to the eye. ph = phase, skyA = ambient light: two short taps toward the sun (Beer's law) */
+vec3 cloudLight(vec3 p,float d,float ph,vec3 skyA,float lod){
+  float ld=0.;for(int i=ZERO;i<2;i++)ld+=cloudDen(p+uSunDir*(uCloudThick*(i==0?0.15:0.45)),lod,false)*(i==0?0.4:0.6);
+  float Tl=exp(-ld*uCloudThick*0.15*cloudSl())*(1.-exp(-d*8.)*0.5);
+  float hf=(p.y-uCloudHeight)/uCloudThick;
+  return uSunCol*Tl*ph*0.8+skyA*(0.35+0.65*hf)*(1.-0.6*uCloudDark);}
 vec4 clouds(vec3 ro,vec3 rd,float tEnd){
   if(uCloudCover<0.01||abs(rd.y)<1e-4)return vec4(0);
   vec3 skyA=ambient();
   if(uCloudVol==1){
-    // raymarch the cloud slab; light from two short taps toward the sun (Beer's law), HG phase, Hillaire integration
+    /* march the slab. The field s says how far away the cloud is (it changes by at most about g per metre), so steps are long in clear
+       air and short at the surface. Between two samples s is taken as a straight line and the density under it is integrated
+       exactly, from where the line enters the cloud: few steps, and no slices. */
     float ta=(uCloudHeight-ro.y)/rd.y,tb=(uCloudHeight+uCloudThick-ro.y)/rd.y;
     float t0=max(min(ta,tb),0.),t1=min(min(max(ta,tb),tEnd),t0+9000.);
-    if(t1<=t0)return vec4(0);
-    bool hq=HQ;int N=hq?30:10;float dt=(t1-t0)/float(N);float t=t0+dt*(hq?rnd():0.5);gCw=hq?0.:min(dt*(0.0006*length(rd.xz)/uCloudSize+0.3*abs(rd.y)/uCloudThick),0.3);
-    float mu=dot(rd,uSunDir);float ph=mix(hg(mu,0.6),hg(mu,-0.25),0.4);
-    float sl=cloudSl();vec3 L=vec3(0);float T=1.;
+    if(t1<=t0||t0>40000.)return vec4(0);
+    bool hq=HQ;int N=hq?60:24;float mu=dot(rd,uSunDir);float ph=mix(hg(mu,0.6),hg(mu,-0.25),0.4);
+    float px=2.*tan(uFov*0.5)/uRes.y,sl=cloudSl(),w=cloudW(),g=0.0012*length(rd.xz)/uCloudSize+0.7*abs(rd.y)/uCloudThick;
+    float dm=uCloudThick*(hq?0.025:0.035),gr=hq?0.008:0.012,j=hq?ldSample(4).y:0.5;
+    vec3 L=vec3(0);float T=1.,Tt=0.,s0=-1.,tp=t0,t=t0+dm*j;float tn=0.;
     for(int i=ZERO;i<N;i++){
-      vec3 p=ro+rd*t;float d=cloudDens(p,hq?5:4);
-      if(d>0.003){
-        float ld=cloudDens(p+uSunDir*(uCloudThick*0.15),3)*0.4+cloudDens(p+uSunDir*(uCloudThick*0.45),3)*0.6;
-        float Tl=exp(-ld*uCloudThick*0.45*sl)*(1.-exp(-d*8.)*0.5);
-        float hf=(p.y-uCloudHeight)/uCloudThick;
-        vec3 Ls=uSunCol*Tl*ph*0.8+skyA*(0.35+0.65*hf)*(1.-0.6*uCloudDark);
-        float sig=d*sl;float a=exp(-sig*dt);L+=T*(1.-a)*Ls;T*=a;if(T<0.03)break;}
-      t+=dt;}
+      vec3 p=ro+rd*t;float hf=clamp((p.y-uCloudHeight)/uCloudThick,0.,1.),b=cloudBody(p.xz,hf),s=b+CLOUD_A,dt=t-tp;
+      float lod=log2(max(max(t*px,hq?0.:dt*0.12)/(11.*uCloudSize),1e-3)),ww=w+(hq?0.:0.25*g*dt);
+      if(s>0.)s=cloudField(p,b,hf,max(lod,0.),lod<1.5);else s=min(s,-0.001);
+      if(tn<=0.&&s0<0.&&s>0.&&dt>0.5*dm){tn=t;t=tp+dt*s0/(s0-s);continue;}   /* first contact: look where the line says the surface is, then go on */
+      if(max(s,s0)>0.){
+        float a0=max(s0,0.),a1=max(s,0.),I0=a0<ww?a0*a0/(2.*ww):a0-0.5*ww,I1=a1<ww?a1*a1/(2.*ww):a1-0.5*ww;
+        float d=abs(s-s0)>1e-4?abs(I1-I0)/abs(s-s0):clamp(s/ww,0.,1.);
+        /* where in this stretch the cloud is: light and distance are taken in the middle of it */
+        float e0=s0<0.?s0/(s0-s):0.,e1=s<0.?s0/(s0-s):1.,le=max(e1-e0,0.02);
+        if(d>0.001){float a=exp(-d*sl*dt),v=T*(1.-a),tl=tp+dt*e0+min(0.5*le*dt,0.7*le/(d*sl));L+=v*cloudLight(ro+rd*tl,d/le,ph,skyA,max(lod,0.)+1.);Tt+=v*tl;T*=a;if(T<0.02)break;}}
+      if(t>=t1)break;
+      s0=s;tp=t;if(tn>t){t=tn;continue;}tn=0.;
+      /* the shortest step that still gets there in time: relaxed near a cloud and near the eye, stricter as steps run out */
+      float fi=float(i)/float(N);t=min(t+max(max(-0.8*s/g,dm+gr*(t-t0)),mix(0.3,0.9,clamp(-8.*s,0.,1.))*(t1-t)/float(N-i)*clamp(t*0.0007+fi*fi,0.1,1.)),t1);}
     float al=1.-T;if(al<0.001)return vec4(0);
-    vec3 c=L/al;c=mix(c,uHorizon,1.-exp(-t0*uHaze*0.00007));
-    return vec4(c,al*exp(-t0*0.00003)*smoothstep(0.,0.04,abs(rd.y)));
+    if(T<0.02)al=1.;
+    vec3 c=L/(1.-T);Tt/=1.-T;c=mix(c,uHorizon,1.-exp(-Tt*uHaze*0.00007));
+    return vec4(c,al*exp(-Tt*0.00003)*(1.-smoothstep(0.35,1.,Tt/40000.)));
   }
   float tc=(uCloudHeight-ro.y)/rd.y;if(tc<0.||tc>tEnd)return vec4(0);
   vec2 xz=ro.xz+rd.xz*tc;float raw=cloudRaw(xz,HQ?6:4);float c=cloudCov(raw);if(c<0.002)return vec4(0);
@@ -1202,7 +1242,7 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
           float thr=mix(0.95,0.15,uCloudCover),wd=mix(0.02,0.45,uCloudSoft)+w;float cc;if(sat){wd+=lost*0.8;thr-=lost*0.4;}cc=smoothstep(thr-w*0.5,thr-w*0.5+wd,f.x*0.75+0.5);
           vec3 am=ambient();float lt=1.-clamp(0.45-0.25*cc,0.,1.)*0.85;
           vec3 cl=mix(am*0.7*(1.-uCloudDark*0.75)+uSunCol*0.05,uSunCol*1.1+am*0.55,lt)*mix(1.,0.45,uCloudDark*smoothstep(0.4,1.,cc));
-          if(uCloudVol==1)cl=uSunCol*exp(-cc*uCloudThick*0.22*cloudSl())*0.7*mix(hg(dot(sd,uSunDir),0.6),hg(dot(sd,uSunDir),-0.25),0.4)+am*0.6*(1.-0.6*uCloudDark);   /* thick clouds are dark from below (as in clouds()): a storm's mirror image was white */
+          if(uCloudVol==1)cl=uSunCol*exp(-cc*uCloudThick*0.073*cloudSl())*0.7*mix(hg(dot(sd,uSunDir),0.6),hg(dot(sd,uSunDir),-0.25),0.4)+am*0.6*(1.-0.6*uCloudDark);   /* thick clouds are dark from below (as in clouds()): a storm's mirror image was white */
           float tcl=uCloudHeight/sd.y;cl=mix(cl,uHorizon,1.-exp(-tcl*uHaze*0.00007));
           fc=mix(fc,cl,cc*exp(-tcl*0.000035)*smoothstep(0.,0.06,sd.y));}
         if(kd==2){float F=(0.02+0.98*pow(1.-clamp(sd.y+0.04,0.,1.),5.))*smoothstep(0.,4.,tp);fc=mix(uWaterCol*(ambient()*0.55+uSunCol*clamp(uSunDir.y,0.,1.)*0.35),fc,F);}
@@ -1459,14 +1499,15 @@ void main(){ZERO=min(uFrame,0);vec2 uv=gl_FragCoord.xy/uRes;
   float px=uBakeDst.z/uRes.x;float sy=max(uSunDir.y,0.08);float T;
   float R=clamp(uDiscSize*1.6*uCloudHeight/sy,px*0.8,400.);   /* sun disc's penumbra at the ground, at least the filter a texel needs */
   if(uCloudVol==1){
-    float thr=mix(0.95,0.15,uCloudCover),w=mix(0.03,0.35,uCloudSoft);const int N=8;float tau=0.;
+    const int N=8;float tau=0.;
     /* a low sun crosses the slab almost lengthwise; the run is capped so cloud shadows keep a shape at sunset */
     vec2 run=uSunDir.xz/sy;run*=min(1.,1.2/max(length(run),1e-3))*uCloudThick;
+    float lod=clamp(log2(px/(11.*uCloudSize)),0.,3.);
     for(int i=ZERO;i<N;i++){float hf=(float(i)+0.5)/float(N);float a=float(i)*2.39996,r=sqrt(fract(float(i)*0.618+0.3))*R;
-      float s=textureLod(uCMap,uv+(run*hf+vec2(cos(a),sin(a))*r)/uBakeDst.z,0.).r-thr-hf*hf*0.32-(1.-smoothstep(0.,0.12,hf))*0.1;
-      tau+=clamp(s/w,0.,1.);}
+      vec2 x=uBakeDst.xy+(uv-0.5)*uBakeDst.z+run*hf+vec2(cos(a),sin(a))*r;
+      tau+=cloudDen(vec3(x.x,uCloudHeight+hf*uCloudThick,x.y),lod,false);}
     tau*=cloudSl()*uCloudThick/float(N)*min(1./sy,1.6);
-    T=mix(exp(-tau),exp(-tau*0.2),0.16);   /* second term: light scattered on through the cloud keeps the cores from going black */
+    T=mix(exp(-tau),exp(-tau*0.07),0.16);   /* second term: light scattered on through the cloud keeps the cores from going black */
   }else{T=0.;
     for(int i=ZERO;i<6;i++){float a=float(i)*2.39996,r=sqrt((float(i)+0.5)/6.)*R;T+=cloudCov(textureLod(uCMap,uv+vec2(cos(a),sin(a))*r/uBakeDst.z,0.).r);}
     T=1.-T/6.*mix(0.72,0.9,uCloudDark);}
@@ -2087,6 +2128,8 @@ function setUniforms(p,o){
   /* v18 cloud noise on units 8 and 9, a blank volume until it is complete */
   gl.activeTexture(gl.TEXTURE8);gl.bindTexture(gl.TEXTURE_3D,cn.done?cnTex:dummy3D);gl.uniform1i(U(p,'uCN'),8);
   gl.activeTexture(gl.TEXTURE9);gl.bindTexture(gl.TEXTURE_3D,cn.done?cdTex:dummy3D);gl.uniform1i(U(p,'uCD'),9);gl.uniform1f(U(p,'uCNOn'),cn.done?1:0);
+  /* v18 cloud coverage on unit 10: whenever a window of it exists (also at night, with cloud shadows off, and in helper passes) */
+  {const w=cm.raw?cmWin(cm.raw):[0,0,1];gl.activeTexture(gl.TEXTURE10);gl.bindTexture(gl.TEXTURE_2D,cm.raw?cmRaw[cm.cur].t:dummyTex);gl.uniform1i(U(p,'uCRaw'),10);gl.uniform4f(U(p,'uCRawL'),w[0],w[1],1/w[2],cm.raw?1:0)}
   gl.activeTexture(gl.TEXTURE0);
   gl.uniform4fv(U(p,'uMtn'),PK.M);gl.uniform1i(U(p,'uMtnCount'),PK.nMt);gl.uniform1f(U(p,'uMaxH'),PK.maxH);
   const Wt=S.water;gl.uniform1i(U(p,'uWaterOn'),Wt.on?1:0);gl.uniform1f(U(p,'uWaterLevel'),Wt.level);gl.uniform1f(U(p,'uWaves'),Wt.waves);
@@ -2200,6 +2243,7 @@ function updateBake(now){
 /* ---------------- v17 cloud shadow map upkeep ---------------- */
 function cloudSlant(){const d=derived().dir,y=Math.max(d[1],.08);return [d[0]/y,d[2]/y]}
 const CQ=.0011,CQ0=[5.3,1.7];   // cloudRaw's scale and offset (keep in step with the shader)
+const cmWin=r=>{const k=CQ/S.sky.cloudSize;return [(r.x-CQ0[0])/k,(r.z-CQ0[1])/k,r.e/k]};   // a noise window in metres, at the current Size
 // The noise window is kept in the noise's own units, so every slider except a large Size change reuses it: cover, softness,
 // thickness, darkness and the sun only redo pass 1, in the same frame, and shadows follow a drag without lag or flicker.
 function warmUp(P,fb){gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.viewport(0,0,1,1);gl.enable(gl.SCISSOR_TEST);gl.scissor(0,0,1,1);gl.useProgram(P.prog);
@@ -2209,10 +2253,12 @@ function updateCloudMap(){
   if(!P_CMAP[2].used||!P_CMAP[1].used){   /* the first draw of each pass gets a frame of its own (one pixel) */
     if(booting||!P_CMAP.every(ok))return;const i=P_CMAP[2].used?1:2;if(can(P_CMAP[i]))warmUp(P_CMAP[i],i===2?cmRay.f:cmFb);return}
   if(!can(P_CMAP[0]))return;
-  if(S.render.cloudShadows===false||S.sky.cloudCover<=.01||derived().dir[1]<=0){cm.ok=false;return}
-  const K=S.sky,k=CQ/K.cloudSize,cs=cloudSlant(),cam=rj?rj.cam:S.cam;
+  /* v18: volumetric clouds read the coverage window too, so it is kept without shadows and without sun as well */
+  const shade=S.render.cloudShadows!==false&&derived().dir[1]>0;if(!shade)cm.ok=false;
+  if(S.sky.cloudCover<=.01||!(shade||S.sky.cloudVol)){cm.ok=false;return}
+  const K=S.sky,k=CQ/K.cloudSize,cs=shade?cloudSlant():[0,0],cam=rj?rj.cam:S.cam;
   const want=[cam.pos[0]+cs[0]*K.cloudHeight,cam.pos[2]+cs[1]*K.cloudHeight];   // where the camera's own sun ray meets the clouds
-  const win=r=>[(r.x-CQ0[0])/k,(r.z-CQ0[1])/k,r.e/k];
+  const win=cmWin;
   const bad=r=>{if(!r)return true;const w=win(r);return Math.max(Math.abs(w[0]-want[0]),Math.abs(w[1]-want[1]))>CE*.08||w[2]<CE*.8||w[2]>CE*1.25};
   if(!cm.job&&bad(cm.raw)){const e=CE*k,g=e/CN*8;cm.job={x:Math.round((want[0]*k+CQ0[0])/g)*g,z:Math.round((want[1]*k+CQ0[1])/g)*g,e,n:0}}   // snapped to whole texels: a new window repeats the old values
   let fresh=false;
@@ -2221,7 +2267,8 @@ function updateCloudMap(){
     gl.uniform4f(U(P_CMAP[0],'uBakeDst'),w[0],w[1],w[2],0);gl.enable(gl.SCISSOR_TEST);
     for(;n>0;n--){gl.scissor(0,J.n*CN/CM_PARTS,CN,CN/CM_PARTS);gl.drawArrays(gl.TRIANGLES,0,3);J.n++}
     gl.disable(gl.SCISSOR_TEST);
-    if(J.n>=CM_PARTS){cm.raw=J;cm.job=null;cm.cur=1-cm.cur;fresh=true}}
+    if(J.n>=CM_PARTS){cm.raw=J;cm.job=null;cm.cur=1-cm.cur;fresh=true;if(K.cloudVol)markDirty()}}
+  if(!shade)return;
   const d=derived();
   const key=[K.cloudCover,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudSize,K.cloudHeight,d.size,Math.max(d.dir[1],.08).toFixed(5),K.cloudVol?K.cloudThick+'|'+d.dir[0].toFixed(5)+'|'+d.dir[2].toFixed(5):''].join('|');
   let redo=fresh||!cm.ok||key!==cm.key;
