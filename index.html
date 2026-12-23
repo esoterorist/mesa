@@ -235,6 +235,9 @@ body.noui #bar,body.noui #panel,body.noui #dots,body.noui #ring,body.noui #gizmo
   - Cloud shape (v18): own code, after the layout in Andrew Schneider's Nubis talks (SIGGRAPH 2015, 2017) and Hillaire 2016:
       coverage x height profile, carved by Perlin-Worley billows, then by finer detail. The march uses the field as a
       distance guide, as in sphere tracing (Hart 1996).
+  - Cloud light (v18): own code. Growing taps toward the sun: Schneider 2015; scattering octaves: Wrenninge, Kulla & Lundqvist,
+      "Oz: The Great and Volumetric" (SIGGRAPH Talks 2013) and Hillaire 2016; dark creases: the in-scatter idea of Schneider 2017;
+      light through thick cloud: the two-stream 1/(1+k tau) law of atmospheric optics.
   - Cloud shadow map (v17): own code; a sun-projected map of the light that gets through the cloud slab (Beer's law),
       in the spirit of the cloud shadow maps in Hillaire 2016 (above); light shafts read a table of its
       averages along lines from the camera (cf. epipolar sampling, Engelhardt & Dachsbacher, I3D 2010).
@@ -753,13 +756,14 @@ float cloudBody(vec2 xz,float hf){float h2=hf*hf,h4=h2*h2;
 /* a turned copy of the noise volume: a level cut through it never repeats, so its tiles can't be seen */
 const mat3 CLOUD_M=mat3(0.6572,0.5163,-0.5491,-0.7071,0.6533,-0.2706,0.2190,0.5661,0.7947);
 /* the body b plus noise. lod = mip level of the base volume (texel 11 m x size); fine: with the smallest detail */
+float gBil=0.;   /* what the billows added in the last call, for the light */
 float cloudField(vec3 p,float b,float hf,float lod,bool fine){
   float sc=pow(uCloudSize,0.7);vec3 q=CLOUD_M*p/(1500.*sc);
   vec2 n=mix(vec2(0.5),textureLod(uCN,q,lod).rg,uCNOn)-0.5;
   float up=smoothstep(0.02,0.35,hf);
   float s=b+mix(0.6,1.,up)*cloudAmp()*n.x;
   /* smaller billows grow on the cloud, not in the air around it (loose specks) */
-  float k=smoothstep(-0.08,0.02,s);s+=0.14*n.y*k*mix(0.7,1.,up);
+  float k=smoothstep(-0.08,0.02,s);s+=0.14*n.y*k*mix(0.7,1.,up);gBil=s-b;
   if(fine&&s>-0.08&&s<cloudW()+0.1){vec2 d=mix(vec2(0.5),textureLod(uCD,q*7.1+n.x*0.05,lod+0.8).rg,uCNOn)-0.5;
     s+=k*mix(mix(-0.08,-0.22,uCloudSoft)*d.y,0.11*d.x,up*(1.-uCloudSoft*uCloudSoft));}
   /* the base: flat, a little ragged, soft over some tens of metres */
@@ -847,12 +851,32 @@ vec4 cirrus(vec3 ro,vec3 rd,float tEnd){
   col=mix(col,uHorizon,1.-exp(-t*uHaze*0.000014));
   return vec4(col,al*exp(-t*0.000007)*smoothstep(-0.01,0.07,rd.y));
 }
-/* light that a bit of cloud at p sends to the eye. ph = phase, skyA = ambient light: two short taps toward the sun (Beer's law) */
-vec3 cloudLight(vec3 p,float d,float ph,vec3 skyA,float lod){
-  float ld=0.;for(int i=ZERO;i<2;i++)ld+=cloudDen(p+uSunDir*(uCloudThick*(i==0?0.15:0.45)),lod,false)*(i==0?0.4:0.6);
-  float Tl=exp(-ld*uCloudThick*0.0072*(0.6+0.8*uCloudDark))*(1.-exp(-d*8.)*0.5);
-  float hf=(p.y-uCloudHeight)/uCloudThick;
-  return uSunCol*Tl*ph*0.8+skyA*(0.35+0.65*hf)*(1.-0.6*uCloudDark);}
+/* ----- v18 cloud light. Sun: optical depth from a few taps whose spacing grows toward the sun (first ones near, so billows shade each
+   other; the last one far, so a cloud shades itself), each blurred as wide as its share of the cone. That depth goes through three
+   octaves of scattering, each reaching deeper and more even in direction than the one before. Sky and ground: from how much cloud lies above. */
+vec3 cloudPhase(float mu){return vec3(mix(hg(mu,-0.2),min(hg(mu,0.85),20.),0.45),mix(hg(mu,-0.12),hg(mu,0.5),0.5),mix(1.,hg(mu,0.25),0.5));}
+/* metres of full-density cloud toward the sun. Moving and still frames cover the same distance, with 3 or 4 taps
+   (the few start a little deeper: matched to the many) */
+float cloudSunDepth(vec3 p,float lod){
+  const int N=HQ?4:3;const float G=HQ?2.8:3.;float len=uCloudThick*(HQ?0.0253:0.065),a=0.,ld=HQ?0.:3.5,w=cloudW();
+  for(int i=ZERO;i<N;i++){float t=a+len*0.5;vec3 q=p+uSunDir*t;float hf=(q.y-uCloudHeight)/uCloudThick;if(hf>=1.)break;
+    float s=cloudBody(q.xz,max(hf,0.)),r=max(t,6.*exp2(lod))*0.0006;
+    if(i<N-1&&s>-CLOUD_A)s=cloudField(q,s,max(hf,0.02),lod+float(i)*(HQ?0.7:1.),false);
+    ld+=len*clamp((s-0.5*w)/(w+r)+0.5,0.,1.);a+=len;len*=G;}
+  return ld;}
+/* light that a bit of cloud at p sends to the eye. ph = the three phases, b = the body's field there (more = deeper in, or in a crease),
+   bil = what the billows add to it */
+vec3 cloudLight(vec3 p,float b,float bil,vec3 ph,float sl,float lod){
+  float hf=clamp((p.y-uCloudHeight)/uCloudThick,0.,1.),tau=cloudSunDepth(p,lod)*sl;
+  float cr=smoothstep(-0.14,0.16,b),low=1.-smoothstep(0.05,0.35,uSunDir.y);
+  vec3 sun=uSunCol*mix(vec3(1),vec3(1.05,0.92,0.68),low)*(0.60*ph.x*exp(-tau*0.9)+0.27*ph.y*exp(-tau*(0.28+0.14*low))+0.10*(1.-0.7*low)*ph.z/(1.+0.25*tau))*mix(1.15,0.5,cr)*(1.+0.9*low);
+  /* cloud above p: the body's own height profile, turned round. Two-stream: diffuse light falls off as 1/(1+k tau) */
+  float top=max(min(sqrt(max(b/0.3+hf*hf,0.)),0.95)-hf,0.),V=1./(1.+0.2*sl*uCloudThick*top*(0.4+2.*max(b,0.)));
+  /* ragged bases, seen in the shade only: where the billows make the cloud denser it is darker, the hollows between are lighter */
+  float rag=mix(clamp(exp(-12.*bil),0.4,2.4),1.,smoothstep(0.02,0.25,hf));
+  vec3 skyU=mix(uZenith,vec3(dot(uZenith,vec3(0.3,0.5,0.2))),0.25)*(1.25+0.25*low*(1.-3.*V))+uHorizon*0.12,gnd=(uSunCol*max(uSunDir.y,0.)*(1.-0.75*uCloudCover)+mix(ambient(),uZenith,0.6*low))*vec3(0.20,0.19,0.165);
+  float dn=1.-hf;
+  return sun+(skyU*V*mix(1.,0.55,cr)+uHorizon*0.12*V+gnd*dn*dn*0.4)*rag*(1.-0.45*uCloudDark);}
 vec4 clouds(vec3 ro,vec3 rd,float tEnd){
   if(uCloudCover<0.01)return vec4(0);
   vec3 skyA=ambient();
@@ -863,10 +887,10 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
     float ry=abs(rd.y)<1e-4?1e-4:rd.y,ta=(uCloudHeight-ro.y)/ry,tb=(uCloudHeight+uCloudThick-ro.y)/ry;
     float t0=max(min(ta,tb),0.),t1=min(min(max(ta,tb),tEnd),t0+9000.);
     if(t1<=t0||t0>40000.)return vec4(0);
-    bool hq=HQ;float TC=hq?0.02:0.05;int N=hq?60:t0>0.?24:34;float mu=dot(rd,uSunDir);float ph=mix(hg(mu,0.6),hg(mu,-0.25),0.4);
+    bool hq=HQ;float TC=hq?0.02:0.05;int N=hq?60:t0>0.?24:34;float mu=dot(rd,uSunDir);vec3 ph=cloudPhase(mu);
     float px=2.*tan(uFov*0.5)/uRes.y,sl=cloudSl(),w=cloudW(),A=CLOUD_A,g=0.0012*length(rd.xz)/uCloudSize+0.7*abs(rd.y)/uCloudThick;
     float dm=uCloudThick*(hq?0.025:0.035)*(0.7+min(t0*0.00025,3.)),gr=hq?0.006:0.012,j=hq?ldSample(4).y:0.5;
-    vec3 L=vec3(0);float T=1.,Tt=0.,s0=-1.,tp=t0,t=t0+dm*j;float tn=0.;
+    vec3 L=vec3(0),li=vec3(0);float T=1.,Tt=0.,s0=-1.,b0=0.,n0=0.,tp=t0,t=t0+dm*j;float tn=0.;
     for(int i=ZERO;i<N;i++){
       vec3 p=ro+rd*t;float hf=clamp((p.y-uCloudHeight)/uCloudThick,0.,1.),b=cloudBody(p.xz,hf)-max((t-t0)*0.00025-1.6,0.),s=b+A,dt=t-tp;
       /* (b: clouds thin out over the last 2.6 km of the march, so its end does not cut one) */
@@ -878,14 +902,16 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
         float d=abs(s-s0)>1e-4?abs(I1-I0)/abs(s-s0):clamp(s/ww,0.,1.);
         /* where in this stretch the cloud is: light and distance are taken in the middle of it */
         float e0=s0<0.?s0/(s0-s):0.,e1=s<0.?s0/(s0-s):1.,le=max(e1-e0,0.02);
-        if(d>0.001){float a=exp(-d*sl*dt),v=T*(1.-a),tl=tp+dt*e0+min(0.5*le*dt,0.7*le/(d*sl));L+=v*cloudLight(ro+rd*tl,d/le,ph,skyA,max(lod,0.)+1.);Tt+=v*tl;T*=a;if(T<TC)break;}}
+        if(d>0.001){float a=exp(-d*sl*dt),v=T*(1.-a),tl=tp+dt*e0+min(0.5*le*dt,0.7*le/(d*sl));
+          if(v>(hq?0.06:0.015)||T>0.99){float m=clamp((tl-tp)/dt,0.,1.),bi=gBil;li=cloudLight(ro+rd*tl,s0<-0.5?b:mix(b0,b,m),s0<0.?bi:mix(n0,bi,m),ph,sl,max(lod,0.)*1.4+0.5);gBil=bi;}   /* (what adds next to nothing reuses the last light) */
+          L+=v*li;Tt+=v*tl;T*=a;if(T<TC)break;}}
       if(t>=t1)break;
-      s0=s;tp=t;if(tn>t){t=tn;continue;}tn=0.;
+      s0=s;b0=b;n0=gBil;tp=t;if(tn>t){t=tn;continue;}tn=0.;
       /* the shortest step that still gets there in time: relaxed near a cloud and near the eye, stricter as steps run out */
       float fi=float(i)/float(N);t=min(t+max(max(-0.8*s/g,dm+gr*(t-t0)),mix(0.2,0.9,clamp(-8.*s,0.,1.))*(t1-t)/float(N-i)*clamp(t*0.0007+fi*fi,0.1,1.)),t1);}
     float al=1.-T;if(al<0.001)return vec4(0);
     if(T<TC)al=1.;
-    vec3 c=L/(1.-T);Tt/=1.-T;c=mix(c,uHorizon,1.-exp(-Tt*uHaze*0.00007));
+    vec3 c=L/(1.-T);Tt/=1.-T;c=mix(c,sky(vec3(rd.x,max(rd.y,0.)*0.5,rd.z),false),1.-exp(-Tt*uHaze*0.00007));
     return vec4(c,al*exp(-Tt*0.00003)*(1.-smoothstep(0.35,1.,Tt/40000.)));
   }
   if(abs(rd.y)<1e-4)return vec4(0);
@@ -1253,8 +1279,9 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
           float thr=mix(0.95,0.15,uCloudCover),wd=mix(0.02,0.45,uCloudSoft)+w;float cc;if(sat){wd+=lost*0.8;thr-=lost*0.4;}cc=smoothstep(thr-w*0.5,thr-w*0.5+wd,f.x*0.75+0.5);
           vec3 am=ambient();float lt=1.-clamp(0.45-0.25*cc,0.,1.)*0.85;
           vec3 cl=mix(am*0.7*(1.-uCloudDark*0.75)+uSunCol*0.05,uSunCol*1.1+am*0.55,lt)*mix(1.,0.45,uCloudDark*smoothstep(0.4,1.,cc));
-          if(uCloudVol==1)cl=uSunCol*exp(-cc*uCloudThick*0.073*cloudSl())*0.7*mix(hg(dot(sd,uSunDir),0.6),hg(dot(sd,uSunDir),-0.25),0.4)+am*0.6*(1.-0.6*uCloudDark);   /* thick clouds are dark from below (as in clouds()): a storm's mirror image was white */
-          float tcl=uCloudHeight/sd.y;cl=mix(cl,uHorizon,1.-exp(-tcl*uHaze*0.00007));
+          if(uCloudVol==1){float ta=cc*uCloudThick*cloudSl()*0.6,V=1./(1.+0.2*ta);   /* thick clouds are dark from below: cloudLight() at the base, in one step */
+            cl=uSunCol*(0.27*mix(hg(dot(sd,uSunDir),-0.12),hg(dot(sd,uSunDir),0.5),0.5)*exp(-ta*0.28)+0.1*V)+((uZenith*1.2+uHorizon*0.12)*V+am*0.05)*(1.-0.45*uCloudDark);}
+          float tcl=uCloudHeight/sd.y;cl=mix(cl,uCloudVol==1?fc:uHorizon,1.-exp(-tcl*uHaze*0.00007));
           fc=mix(fc,cl,cc*exp(-tcl*0.000035)*smoothstep(0.,0.06,sd.y));}
         if(kd==2){float F=(0.02+0.98*pow(1.-clamp(sd.y+0.04,0.,1.),5.))*smoothstep(0.,4.,tp);fc=mix(uWaterCol*(ambient()*0.55+uSunCol*clamp(uSunDir.y,0.,1.)*0.35),fc,F);}
       }else{
