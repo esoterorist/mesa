@@ -3,7 +3,7 @@
 //
 //   node tools/doctor.mjs <index.html> [--sky] [--out DIR] [--only REGEXP] [--fuzz N] [--seed N] [--base old.html] [--accept]
 //     --sky       sky and clouds only (starts in seconds; the full app needs ~3 minutes in software GL)
-//     --only      run only checks whose name matches (lint, scene, steady, tiles, sweep, motion, light, late, extremes, fuzz, speed)
+//     --only      run only checks whose name matches (lint, scene, steady, tiles, sweep, motion, fly, pace, light, late, extremes, fuzz, speed)
 //     --fuzz N    N random worlds (default 6); --seed makes them repeatable (each finding prints what to rerun)
 //     --base      an older build to compare speed with
 //     --accept    write today's findings to tools/doctor-known.json: they are listed as "known" from then on
@@ -104,7 +104,7 @@ export async function examine(file,o={}){
   const D=new Doctor(o),src=o.src||fs.readFileSync(file,'utf8'),T0=Date.now();
   if(D.want('lint')){D.log('lint: reading the source');lint(D,src)}else{const q={add(){}};lint(q,src);D.range=q.range}
   if(Object.keys(D.range).length<12)D.add('BUG','lint','slider list','the doctor can no longer read the sliders from the source: update its pattern');
-  if(!/scene|steady|tiles|sweep|motion|light|late|extremes|fuzz|speed/.test(D.only||'scene'))return finish(D,T0);
+  if(!/scene|steady|tiles|sweep|motion|fly|pace|light|late|extremes|fuzz|speed/.test(D.only||'scene'))return finish(D,T0);
   const tmp=path.join(D.out,'_build.html');fs.writeFileSync(tmp,src.replace('<head>','<head><script>('+GUARD+')()</'+'script>'));
   let p;try{p=await (D.sky?openSky:open)(tmp,{browser:o.browser})}catch(e){D.add('BUG','start','start-up',e.message.slice(0,700));return finish(D,T0)}
   const note=async(check,where,r,extra={})=>{for(const s of r){const pics=[];if(s.pic){pics.push(await s.pic.png());if(s.at)pics.push(await crop(s.pic,...s.at,64))}D.add(s.sev,check,`${where}: ${s.k}`,s.msg,{pics,...extra})}};
@@ -116,7 +116,7 @@ export async function examine(file,o={}){
     const s1=await p.shot({w:W,h:H,spp:16,seed:1000}),s2=await p.shot({w:W,h:H,spp:16,seed:1000}),s3=await p.shot({w:W,h:H,spp:96,seed:50000});/* against the finished picture: a second run of 16 can repeat the same fixed pattern and hide its grain */if(rms(L8(s1),L8(s2))>0)D.add('BUG','steady',n+': not repeatable','the same still picture came out different the second time');
     const q=rms(L8(s1),L8(s3));D.notes.push(`${n}: grain after 16 samples ${q.toFixed(2)}/255`);if(q>2.5)D.add('LOOK','steady',n+': grain',`after 16 samples the still picture has rms ${q.toFixed(1)}/255 of noise left`,{pics:[await s1.png()]})}}
   if(D.want('tiles')){D.log('tiles: a big render cut in pieces must match the whole');for(const n of names.filter(n=>['cumulus','inside','default'].includes(n))){await p.scene(SC[n]);
-    for(const live of [true,false]){const A=await p.shot({w:W,h:H,spp:2,live}),B=await p.shot({w:W/2,h:H/2,spp:2,live,tile:[60,40,W,H]});let e=0,at=null;for(let y=0;y<H/2;y++)for(let x=0;x<W/2;x++){const tm=v=>255*Math.pow(v/(1+v),.4545),d=Math.abs(tm(A.hdr[((y+40)*W+x+60)*4+1])-tm(B.hdr[(y*W/2+x)*4+1]));   /* linear picture: the display's vignette belongs to the whole picture */if(d>e){e=d;at=[x+60,y+40]}}
+    for(const live of [true,false]){/* (reflections without the previous frame: it can't belong to both) */const A=await p.shot({w:W,h:H,spp:2,live,nohist:true}),B=await p.shot({w:W/2,h:H/2,spp:2,live,nohist:true,tile:[60,40,W,H]});let e=0,at=null;for(let y=0;y<H/2;y++)for(let x=0;x<W/2;x++){const tm=v=>255*Math.pow(v/(1+v),.4545),d=Math.abs(tm(A.hdr[((y+40)*W+x+60)*4+1])-tm(B.hdr[(y*W/2+x)*4+1]));   /* linear picture: the display's vignette belongs to the whole picture */if(d>e){e=d;at=[x+60,y+40]}}
       if(e>(live?2:3))D.add('BUG','tiles',n+(live?' (moving)':' (still)'),`a tile differs from the same part of the whole picture by up to ${e.toFixed(0)}/255: big renders will show seams`,{pics:[await crop(A,...at,64)]})}}}
   if(D.want('sweep')){D.log('sweep: drag every sky slider and look for jumps');const N=12;for(const [k,[lo,hi,label]] of Object.entries(D.range||{}).filter(([k])=>/^(sky|sun)\./.test(k)&&!/stars/.test(k))){
     await p.scene(SC.cumulus);const pic=[];for(let i=0;i<=N;i++){const v=lo+(hi-lo)*i/N;await p.run(`{S.${k}=${v};changed();0}`);await p.maps();pic.push([v,await p.shot({w:120,h:75,live:true})])}
@@ -138,6 +138,8 @@ export async function examine(file,o={}){
     const cm=await p.run('({p:S.cam.pitch,f:S.cam.fov*D2R})'),hz=(1-Math.tan(cm.p)/Math.tan(cm.f/2))*h/2,wb=worstBlock(b,a,w,h),q=seams(b,w,h).filter(z=>z.v||Math.abs(z.k-hz)>h*.03),m=meanOf(b)-meanOf(a);D.notes.push(`${n}: on screen while flying: mean off by ${m.toFixed(1)}/255, worst patch ${wb.d.toFixed(0)}`);
     if(q.length)D.add('BUG','motion',n+': line on screen',`a line right across the moving picture at ${q[0].v?'column':'row'} ${q[0].k}`,{pics:[await f.png()]});
     if(Math.abs(wb.d)>30||Math.abs(m)>5)D.add('LOOK','motion',n+': on screen',`the moving picture differs from the still one (mean ${m.toFixed(1)}, worst patch ${wb.d.toFixed(0)}/255)`,{pics:[await f.png(),await s.png(),await crop(f,wb.x+12,wb.y+12)]})}}
+  if(D.want('pace'))await paceCheck(D,p);
+  if(D.want('fly')&&!D.sky)await flyCheck(D,p);
   if(D.want('light'))await lightCheck(D,p,src);
   if(D.want('late'))await lateCheck(D,p);
   if(D.want('extremes')){D.log('extremes: every slider at both ends');for(const [k,[lo,hi,label]] of Object.entries(D.range||{}).filter(([k])=>!D.sky||/^(sky|sun)\./.test(k)))for(const v of [lo,hi]){await p.scene(SC.cumulus);await p.run(`{S.${k}=${v};changed();0}`);await p.maps();
@@ -153,6 +155,37 @@ export async function examine(file,o={}){
   if(D.want('speed')&&o.base!==null&&val('base')){D.log('speed: against the older build');const times=async(q)=>{const t={};for(const n of ['cumulus','storm','above']){await q.scene(SC[n]);for(const live of [true,false]){const a=[];for(let i=0;i<7;i++)a.push((await q.shot({w:320,h:200,spp:2,live})).ms/2);t[n+(live?' moving':' still')]=Math.min(...a)}}return t};
     const t1=await times(p),q=await (D.sky?openSky:open)(val('base'),{}),t0=await times(q),t2=await times(p);await q.done();for(const k in t1){const r=Math.min(t1[k],t2[k])/t0[k];D.notes.push(`speed ${k}: ${(r*100).toFixed(0)} % of the old build's time (${Math.min(t1[k],t2[k]).toFixed(0)} vs ${t0[k].toFixed(0)} ms, software GL)`);if(r>1.5)D.add('LOOK','speed',k,`takes ${r.toFixed(2)}x as long as the old build`)}}
   await p.done();fs.rmSync(tmp,{force:true});return finish(D,T0)}
+
+/* v19: the frame pacing, fed with made-up frame times: slowness that a lower resolution doesn't cure must not cost resolution for good */
+async function paceCheck(D,p){D.log('pace: does the moving picture keep its resolution on a busy machine?');
+  if(await p.run("typeof paceStep==='undefined'")){D.add('LOOK','pace','controller','this build has no paceStep to test');return}
+  for(const timer of [true,false]){const r=await p.run(`(()=>{const keep=JSON.stringify(pace);paceMode(!${timer});paceMode(${timer});let t=1e6,sum=0,n=0;
+      /* the work needs 6 ms at full budget; the machine adds its own delays: 33 ms frames whatever we do, for a minute */
+      if(!${timer})pace.k=.3;const k0=pace.k;for(let i=0;i<1800;i++){t+=33.3;paceStep(33.3,t);sum+=pace.k;n++}const busy=sum/n/k0;
+      /* now a scene that really is too slow: the cost follows k */
+      pace.k=k0;pace.probe=null;pace.until=0;let ms=0;for(let i=0;i<400;i++){ms=16.7*Math.ceil(26*pace.k/k0/16.7);t+=ms;paceStep(ms,t)}const cured=ms;
+      Object.assign(pace,JSON.parse(keep));return {busy,cured}})()`);
+    D.notes.push(`pace (${timer?'GPU timer':'no timer'}): keeps ${(100*r.busy).toFixed(0)} % of its budget on a busy machine; a scene that is too slow settles at ${r.cured.toFixed(0)} ms`);
+    if(r.busy<.7)D.add('BUG','pace','busy machine '+(timer?'with':'without')+' timer',`the moving picture gives up ${(100-100*r.busy).toFixed(0)} % of its budget though that gains nothing`);
+    if(r.cured>20)D.add('BUG','pace','slow scene '+(timer?'with':'without')+' timer',`stays at ${r.cured.toFixed(0)} ms a frame though a lower resolution would help`)}}
+
+/* v19: press the real keys and see where the flight goes: runaway climbs, crawling, bumps, a camera that never stops, land that
+   smears (cache layers left behind) or vanishes in the haze */
+async function flyCheck(D,p){D.log('fly: hold the keys and see where it goes');
+  const fly=(keysOn,secs,after=0)=>p.run(`(()=>{keys.clear();for(const k of ${JSON.stringify(keysOn)})keys.add(k);const out=[],dt=1/30;let t=performance.now()+1e5,lag=0;const go=()=>{t+=33;updateFly(dt);updateBake(t);
+      for(let k=0;k<BL;k++)lag=Math.max(lag,Math.max(Math.abs(S.cam.pos[0]-bakeL[k*4]),Math.abs(S.cam.pos[2]-bakeL[k*4+1]))/bakeL[k*4+2]);out.push([...S.cam.pos,S.cam.pos[1]-groundY(S.cam.pos[0],S.cam.pos[2])])};
+      for(let i=0;i<${secs}*30;i++)go();keys.clear();let stop=0;for(;stop<${after}*30&&flying();stop++)go();return {out,lag,stop:stop/30}})()`);
+  const stripes=(r,n)=>{if(r.lag>.168)D.add('BUG','fly',n+': land cache',`a layer of the land cache lags ${(r.lag*100).toFixed(0)} % of its size behind the camera (16.7 % allowed): the land smears into stripes`)};
+  await p.scene('');let r=await fly(['KeyW','KeyE','ShiftLeft'],6);stripes(r,'climb');const y=r.out.map(q=>q[1]),y2=y[59],top=Math.max(...y);
+  D.notes.push(`fly: Shift+W+E climbs to ${y2.toFixed(0)} m in 2 s, ${top.toFixed(0)} m in 6 s`);if(y2>1200||top>4200)D.add('BUG','fly','climb',`runs away: ${y2.toFixed(0)} m up after 2 s, ${top.toFixed(0)} m after 6 s`);
+  /* is there still land to be seen from up there? the same view with and without haze, no clouds */
+  await p.run('{S.cam.pitch=-.35;S.sky.cloudCover=0;changed();0}');await p.maps();const con=s=>{const a=L8(s).subarray(0,s.w*s.h>>1),m=meanOf(a);let v=0;for(const q of a)v+=(q-m)**2;return Math.sqrt(v/a.length)};
+  const seen=await p.shot({w:240,h:150,live:true}),hz=await p.run('S.sky.haze');await p.run('{S.sky.haze=0;S.sky.fogDensity=0;changed();0}');await p.maps();const clear=await p.shot({w:240,h:150,live:true}),q=con(seen)/con(clear);
+  D.notes.push(`fly: ${(q*100).toFixed(0)} % of the land's contrast is left from ${top.toFixed(0)} m up`);if(q<.22)D.add('BUG','fly','land from above',`the land vanishes in the haze (${(q*100).toFixed(0)} % of its contrast left): only clouds remain in view`,{pics:[await seen.png(),await clear.png()]});
+  await p.scene('');r=await fly(['KeyW'],5,4);stripes(r,'low');const o=r.out,N=150;let jerk=0;for(let i=2;i<N;i++)jerk=Math.max(jerk,Math.abs(o[i][1]-2*o[i-1][1]+o[i-2][1])*900);const low=Math.min(...o.slice(20,N).map(q=>q[3])),v=[];for(let i=30;i<N;i++)v.push(Math.hypot(o[i][0]-o[i-1][0],o[i][2]-o[i-1][2])*30);
+  D.notes.push(`fly: W over the land: slowest ${Math.min(...v).toFixed(0)} m/s, lowest ${low.toFixed(1)} m, hardest bump ${(jerk/9.8).toFixed(0)} g, stops in ${r.stop.toFixed(1)} s`);
+  if(Math.min(...v)<20)D.add('BUG','fly','crawl',`slows down to ${Math.min(...v).toFixed(0)} m/s near the ground`);if(low<4)D.add('LOOK','fly','scrapes the ground',`${low.toFixed(1)} m above it`);if(jerk>9.8*60)D.add('LOOK','fly','bumps',`${(jerk/9.8).toFixed(0)} g`);if(r.stop>=2)D.add('BUG','fly','stop',`still moving ${r.stop.toFixed(1)} s after the keys are let go`);
+  await p.scene('cam(0,-1500,0,0,-.3)');r=await fly(['KeyW','ShiftLeft'],4);stripes(r,'fast');await p.run('{keys.clear();typeof stopFly===\'function\'&&stopFly();0}')}
 
 /* does the shadow on the ground belong to the cloud above it? March the clouds as drawn along the sun ray and compare with the baked map */
 async function lightCheck(D,p,src){
@@ -196,6 +229,7 @@ const PLANTS=[
   ['NaN in the clouds','scene',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(rd.y>0.2&&rd.y<0.24)return vec4(sqrt(-rd.y));'),/broken pixels/],
   ['moving frames too bright','scene',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(!HQ)return vec4(uSunCol,0.5);'),/moving vs still/],
   ['tile offset forgotten','tiles',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(gl_FragCoord.x<30.)return vec4(0.);'),/tiles/],
+  ['a busy machine costs resolution for good','pace',s=>s.replace('else{P.k=p.k;P.probe=null;','else{P.probe=null;'),/pace.*busy/],
   ['shadow map out of step with the clouds','light',s=>s.replace(/(float cloudT\(vec3 p,float lod\)\{)/,'$1p.xz+=1500.;'),/light/],
   ['shadows made before the noise arrived','late',s=>s.replace("K.cloudVol?cn.done+'|'+","K.cloudVol?"),/late/],
   ['jump in a slider','sweep',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(uCloudCover>0.62)return vec4(0.);'),/sweep.*Cover/],

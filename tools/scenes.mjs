@@ -26,7 +26,7 @@ for(const n of which==='all'?Object.keys(SC):which.split(',')){
     await p.waitForFunction(()=>{const i=__mesa.info();return i.bakeOK&&i.shadowMap},null,{timeout:180000});
     if(mode!=='live'){await p.evaluate(()=>__mesa.markDirty());await p.waitForFunction(()=>document.querySelector('#ringt').textContent==='Ready',null,{timeout:300000});await p.screenshot({path:`${out}/${n}-still.png`})}
     if(mode!=='still'){ // steady drift with the live scale pinned, so before/after live frames compare
-      await p.evaluate(()=>new Promise(res=>{let k=0;const go=()=>{__get('scale=.6');__get('liveCeil=.6');__mesa.S().cam.pos[0]+=.15;__mesa.markDirty();if(++k<14)requestAnimationFrame(go);else res()};go()}));await p.screenshot({path:`${out}/${n}-live.png`})}
+      await p.evaluate(()=>new Promise(res=>{let k=0;const go=()=>{__get('scale=.6');__get("typeof pace!=='undefined'?pace.fix=.6:liveCeil=.6");__mesa.S().cam.pos[0]+=.15;__mesa.markDirty();if(++k<14)requestAnimationFrame(go);else res()};go()}));await p.screenshot({path:`${out}/${n}-live.png`})}
     r.bench=await p.evaluate(()=>__mesa.bench?__mesa.bench(6):null)}catch(e){r.fail=e.message.slice(0,300)}
   r.errs=[...new Set(errs)];console.log(JSON.stringify(r));fs.rmSync(tmp,{force:true});await p.close()}
 await b.close();

@@ -62,14 +62,14 @@ void main(){`);
 const PAGE=`window.__lab=__get(\`(()=>{const b64=a=>{const u=new Uint8Array(a.buffer);let s='';for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode.apply(null,u.subarray(i,i+32768));return btoa(s)};
   let A=null,B=null,D=null;
   const pass=(T,P,w,h,q,b,x)=>{if(!window.__skyOn)return scenePass(T,P,w,h,q,b,x);const G=__sky[q];gl.bindFramebuffer(gl.FRAMEBUFFER,T.f);gl.viewport(0,0,w,h);gl.useProgram(G.prog);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,P.t);gl.uniform1i(U(G,'uPrev'),0);setUniforms(G,{res:[w,h],quality:q,blend:b,frame:frameNo++,...x});gl.drawArrays(gl.TRIANGLES,0,3)};const size=(w,h)=>{if(A&&A.w===w&&A.h===h)return;for(const t of [A,B,D])freeTarget(t);A=makeTarget(w,h);B=makeTarget(w,h);D=makeTarget(w,h,[gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE],gl.NEAREST)};
-  return {shot({w,h,spp,live,seed=1000,tile,conv=0,dn=0}){size(w,h);frameNo=seed;const t0=performance.now();let T=A,P=B;
+  return {shot({w,h,spp,live,seed=1000,tile,conv=0,dn=0,nohist=false}){size(w,h);frameNo=seed;const t0=performance.now();let T=A,P=B;
       const x={hideSel:true,conv};if(tile){x.tileOff=[tile[0],tile[1]];x.res=[tile[2],tile[3]]}
-      if(live){pass(T,P,w,h,0,1,x);[T,P]=[P,T];pass(T,P,w,h,0,1,{...x,hist:{cam:JSON.parse(JSON.stringify(S.cam)),w,h}})}
+      if(live){pass(T,P,w,h,0,1,x);[T,P]=[P,T];pass(T,P,w,h,0,1,nohist?x:{...x,hist:{cam:JSON.parse(JSON.stringify(S.cam)),w,h}})}
       else for(let i=0;i<spp;i++){[T,P]=[P,T];pass(T,P,w,h,1,1/(i+1),{...x,sample:i})}
       const hdr=new Float32Array(w*h*4);gl.bindFramebuffer(gl.FRAMEBUFFER,T.f);gl.readPixels(0,0,w,h,gl.RGBA,gl.FLOAT,hdr);const ms=performance.now()-t0;
       dispDenoise=dn;displayPass(T,D.f,w,h,1,1);const ldr=new Uint8Array(w*h*4);gl.bindFramebuffer(gl.FRAMEBUFFER,D.f);gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,ldr);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
       return {w,h,ms,hdr:b64(hdr),ldr:b64(ldr)}},
     motion(n,code,keep,s){const out=[],go=eval('($k)=>{'+(code||'')+'}');liveHist=null;gpuT.off=true;gpuT.ok=false;
-      for(let k=0;k<n;k++){go(k);repack();markDirty();/* our clock runs ahead of the real one: without this the app thinks the view came to rest */lastChange=Math.max(lastChange,__loop.t);scale=s;liveCeil=s;__loop.step(1);
+      for(let k=0;k<n;k++){go(k);repack();markDirty();/* our clock runs ahead of the real one: without this the app thinks the view came to rest */lastChange=Math.max(lastChange,__loop.t);scale=s;if(typeof pace!=='undefined')pace.fix=s;else liveCeil=s;__loop.step(1);
         if(k>=n-keep){const w=W,h=H,ldr=new Uint8Array(w*h*4);size(w,h);displayPass(acc[1-cur],D.f,w,h,dispScale[0],dispScale[1]);gl.bindFramebuffer(gl.FRAMEBUFFER,D.f);gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,ldr);gl.bindFramebuffer(gl.FRAMEBUFFER,null);out.push({w,h,ldr:b64(ldr)})}}
       return out}}})()\`)`;

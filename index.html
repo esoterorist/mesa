@@ -884,7 +884,9 @@ vec3 cloudLight(vec3 p,float b,float bil,vec3 ph,float sl,float lod){
   vec3 skyU=mix(uZenith,vec3(dot(uZenith,vec3(0.3,0.5,0.2))),0.25)*(1.25+0.25*low*(1.-3.*V))+uHorizon*0.12,gnd=(uSunCol*max(uSunDir.y,0.)*(1.-0.75*uCloudCover)+mix(ambient(),uZenith,0.6*low))*vec3(0.20,0.19,0.165);
   float dn=1.-hf;
   return sun+(skyU*V*mix(1.,0.55,cr)+uHorizon*0.12*V+gnd*dn*dn*0.4)*rag*(1.-0.45*uCloudDark);}
+float gCloudD=1e5;   /* v19: how far away the cloud on this ray is */
 vec4 clouds(vec3 ro,vec3 rd,float tEnd){
+  gCloudD=1e5;
   if(uCloudCover<0.01)return vec4(0);
   vec3 skyA=ambient();
   if(uCloudVol==1){
@@ -921,7 +923,7 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
       float fi=float(i)/float(N);t=min(t+max(max((hq?-0.8:-1.3)*(s+0.75*pow(hf,8.))/g,dm+gr*(t-t0)),(hq?mix(0.2,0.9,clamp(-8.*s,0.,1.)):min(0.08+0.8*smoothstep(0.08,0.35,-s),0.9))*(t1-t)/float(N-i)*clamp(t*0.0007+fi*fi,0.1,1.)),t1);}
     float al=1.-T;if(al<0.001)return vec4(0);
     if(T<TC)al=1.;
-    vec3 c=L/(1.-T);Tt/=1.-T;c=mix(c,sky(vec3(rd.x,max(rd.y,0.)*0.5,rd.z),false),1.-exp(-Tt*uHaze*0.00007));
+    vec3 c=L/(1.-T);Tt/=1.-T;gCloudD=Tt;c=mix(c,sky(vec3(rd.x,max(rd.y,0.)*0.5,rd.z),false),1.-exp(-Tt*uHaze*0.00007));
     return vec4(c,al*exp(-Tt*0.00003)*(1.-smoothstep(0.35,1.,Tt/40000.)));
   }
   if(abs(rd.y)<1e-4)return vec4(0);
@@ -938,10 +940,16 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
 }
 float gRay=0.;   // v17: light shafts through the clouds: log of the brightness change of everything the ray crossed (set by fogParams, used in render)
 // returns (added colour, transmittance): fogged = col*T + add
+/* v19: how much air lies on the way: even up to 400 m, then thinning with height (the exact mean along the ray), so land stays in view
+   from high up instead of vanishing under the clouds. Near the ground nothing changes. Very far land still melts into the horizon. */
+float airH(float y){return y<400.?y:1600.-1200.*exp((400.-y)/1200.);}
+float airWay(float y,float ry,float t){float s=min(t,15000.),dy=ry*s;
+  float m=abs(dy)<2.?exp(-max(y-400.,0.)/1200.):(airH(y+dy)-airH(y))/dy;float far=smoothstep(9000.,28000.,t);
+  return s*mix(m,1.+2.*smoothstep(400.,1500.,y),far);}
 vec4 fogParams(vec3 ro,vec3 rd,float t,bool hq){
   gRay=0.;bool isSky=t>1e8;t=min(t,40000.);
   float sunA=pow(clamp(dot(rd,uSunDir),0.,1.),6.);
-  float hz=isSky?0.:1.-exp(-min(t,15000.)*uHaze*0.00016);
+  float hz=isSky?0.:1.-exp(-airWay(ro.y,rd.y,t)*uHaze*0.00016);
   bool cs=uCMapL.w>0.5&&uFx.y==1&&uShafts>0.&&ro.y<uCloudHeight&&distance(ro,uCamPos)<4.+uAperture;   /* the table holds camera rays only (not reflections) */
   /* v17: air in cloud shadow scatters less sun than air in a gap */
   float csk=clamp((uCloudHeight-ro.y)*0.01,0.,1.);   /* fades out as the camera climbs into the clouds */
@@ -1216,7 +1224,7 @@ float glassExit(int i,vec3 p,vec3 d,out vec3 n){
 /* ===== v17 seam: what a reflected ray sees in LIVE frames (one call site in render(); owner: reflections) ===== */
 /* fogParams' haze and height fog without the shafts and the sun's halo: a handful of operations (t > 1e8 = sky) */
 vec4 airLite(vec3 ro,vec3 rd,float t){
-  float hz=t>1e8?0.:1.-exp(-min(t,15000.)*uHaze*0.00016);vec4 r=vec4(uHorizon*hz,1.-hz);
+  float hz=t>1e8?0.:1.-exp(-airWay(ro.y,rd.y,min(t,40000.))*uHaze*0.00016);vec4 r=vec4(uHorizon*hz,1.-hz);
   if(uFogDensity>0.001){t=min(t,40000.);float b=1./max(uFogHeight,1.),k=rd.y*b,f=uFogDensity*0.006*exp(-max((ro.y-uWaterLevel*float(uWaterOn))*b,-20.));
     f*=abs(k*t)<1e-3?t:(1.-exp(min(-k*t,60.)))/k;f=1.-exp(-max(f,0.));r=vec4(mix(r.xyz,uFogCol*(0.12+0.7*uSunLvl),f),r.w*(1.-f));}
   return r;}
@@ -1386,6 +1394,17 @@ vec3 waterNormal(vec2 x,vec3 rd,float t){
     q-=d*(e*f*0.35/k);k*=1.53;}
   return vec3(g,rv);
 }
+#ifdef LIVE
+/* v19: the finished picture shades close ground with the three octaves after the ones in the height cache. Moving frames get the slope of
+   the first two of them (same noise, same places), faded out before they reach pixel size: ground no longer turns to plastic in flight. */
+vec3 nearDetail(vec2 x,vec3 n,float t){
+  float fp=max(t*2.*tan(uFov*0.5)/uRes.y,1e-3);
+  vec2 p=x*uTScale+uTSeed;mat2 m=mat2(1.);float b=0.5,f=uTScale;vec2 g=vec2(0);
+  for(int i=ZERO;i<uTOct;i++){p=M2*p*2.;m=M2*m*2.;b*=uTGain;f*=2.;}
+  for(int i=ZERO;i<2;i++){float w=1.-smoothstep(0.12,0.4,fp*f);if(w>0.)g+=w*b*(noised(p).yz*m);p=M2*p*2.;m=M2*m*2.;b*=uTGain;f*=2.;}
+  g*=uTScale*uTHeight/(1.+uTErode*1.1*float(uTOct));
+  return normalize(vec3(n.x-g.x*n.y,n.y,n.z-g.y*n.y));}
+#endif
 vec3 render(vec3 ro,vec3 rd,bool hq){
   // one loop, so the heavy march/shade code is compiled only once (drivers inline every call)
   vec3 acc=vec3(0),thr=vec3(1);bool sunny=true;   /* sunny: this ray may see the sun's disc (reflected rays get it from specLight) */
@@ -1430,6 +1449,9 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
     }else if(hit){
       tEnd=th;int id=int(h.y);vec3 p=ro+rd*th;p.y-=gDrop;
       vec3 n=calcNormal(p,th,id,prim?(hq?fineOct(th):uTOct):max(uTOct-2,3),hqp);
+#ifdef LIVE
+      if(prim&&id==0&&th<260.)n=nearDetail(p.xz,n,th);
+#endif
       Mat m;col=surfBasic(p,n,rd,id,th,hqp,prim?(hq?44:20):(hq?20:0),m);
       bool shiny=id>0&&m.rough<0.3;float nv=clamp(dot(n,-rd),0.,1.);vec3 E=vec3(0);
       if(id>0||m.rough<0.5){
@@ -1475,6 +1497,10 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
     if(!prim)col=min(col,vec3(gSoft>0.03?4.:10.));
     vec4 fg=fogParams(ro,rd,tEnd,hqp);
     vec4 cl=clouds(ro,rd,tEnd);
+#ifdef LIVE
+    if(prim&&cl.a>0.5&&gCloudD<gDepth)gDepth=tEnd>1e8?2e5+gCloudD:gCloudD;   /* v19: the next frame finds a cloud where the cloud was, not where the land behind it was (dotted edges in flight).
+       + 2e5 = a cloud in front of open sky: reflections look for the sky by its large distance and must still find it */
+#endif
     /* v18: ground fog lies in front of the clouds too. For sky rays its share is known (fogParams without the haze, which clouds() has already
        applied); where land lies behind a cloud, or the view goes down past the clouds, the fog is mostly behind them: there the cloud goes on top as before */
     if(tEnd>1e8&&rd.y>0.)col=mix(col,cl.rgb,cl.a)*fg.w+fg.xyz;else col=(col*fg.w+fg.xyz)*(1.-cl.a)+cl.rgb*cl.a;
@@ -1736,6 +1762,7 @@ precision highp float;precision highp int;
 uniform sampler2D uCur,uHist;uniform ivec2 uASize;uniform int uHistOK;uniform vec2 uPhase,uRes,uHistRes;
 uniform vec3 uCamPos,uPrevPos;uniform mat3 uCamMat,uPrevMat;uniform float uTf,uPrevTf,uWl,uCalm;out vec4 o;
 vec4 A(ivec2 q){return texelFetch(uCur,clamp(q,ivec2(0),uASize-1),0);}
+float D(float a){return a>1.5e5?a-2e5:a;}   /* v19: distance without the cloud-over-sky mark (see render) */
 void main(){
   ivec2 P=ivec2(gl_FragCoord.xy);ivec2 ph=ivec2(uPhase);ivec2 Q=P-ph;
   if(Q.x>=0&&Q.y>=0&&(Q.x&1)==0&&(Q.y&1)==0){o=A(Q>>1);return;}
@@ -1745,7 +1772,9 @@ void main(){
   /* v17: on a row or column of fresh samples only the two neighbours count: a cloud streak one row thin used to come out dotted */
   if(f.y==0.){s01=s00;s11=s10;}if(f.x==0.){s10=s00;s11=s01;}
   vec3 mn=min(min(s00.rgb,s10.rgb),min(s01.rgb,s11.rgb)),mx=max(max(s00.rgb,s10.rgb),max(s01.rgb,s11.rgb));
-  float d=min(min(s00.a,s10.a),min(s01.a,s11.a)),d2=max(max(s00.a,s10.a),max(s01.a,s11.a));
+  /* nearest and farthest distance, each with its mark (r, r2) */
+  float r=s00.a,r2=s00.a;if(D(s10.a)<D(r))r=s10.a;if(D(s01.a)<D(r))r=s01.a;if(D(s11.a)<D(r))r=s11.a;if(D(s10.a)>D(r2))r2=s10.a;if(D(s01.a)>D(r2))r2=s01.a;if(D(s11.a)>D(r2))r2=s11.a;
+  float d=D(r),d2=D(r2);
   if(uHistOK==1){
     vec2 uv=(2.*(vec2(P)+0.5)-uRes)/uRes.y;vec3 rd=normalize(uCamMat*vec3(uv*uTf,1.));
     /* v17: at a silhouette the pixel may belong to either side: try the near depth, then the far one (it used to be always near: jagged, dotted outlines) */
@@ -1754,14 +1783,18 @@ void main(){
     if(l.z>0.05){vec2 hp=(l.xy/(l.z*uPrevTf)*uHistRes.y+uHistRes)*0.5;
       if(all(greaterThan(hp,vec2(0.5)))&&all(lessThan(hp,uHistRes-0.5))){
         vec4 h=texture(uHist,hp/vec2(textureSize(uHist,0)));float de=length(v),tol=0.05*de+0.4;
-        if(abs(h.a-de)>=tol)h=texelFetch(uHist,ivec2(hp),0);   /* the filter mixed two depths: the nearest texel is one or the other */
-        if(abs(h.a-de)<tol){vec3 e=(mx-mn)*0.12+0.002*(mx+mn);vec3 c=clamp(h.rgb,mn-e,mx+e);
+        if(abs(D(h.a)-de)>=tol)h=texelFetch(uHist,ivec2(hp),0);   /* the filter mixed two depths: the nearest texel is one or the other */
+        if(abs(D(h.a)-de)<tol){vec3 e=(mx-mn)*0.12+0.002*(mx+mn);vec3 c=clamp(h.rgb,mn-e,mx+e);
           /* v17: every pixel is drawn afresh within four frames, so while only the camera moves (uCalm = 1) the history is
              mostly believed: clamping it fully wiped out detail finer than the sample grid three frames out of four */
           c=mix(c,h.rgb,uCalm);
           /* v17: reflections don't move with the water they lie on, so on water the history counts for less */
-          if(abs(X.y-uWl)<0.004*dd+0.02)c=mix(clamp(h.rgb,mn-e,mx+e),sp.rgb,0.5);o=vec4(c,dd);return;}}}}}
-  o=vec4(sp.rgb,d);
+          if(abs(X.y-uWl)<0.004*dd+0.02)c=mix(clamp(h.rgb,mn-e,mx+e),sp.rgb,0.5);o=vec4(c,i==0?r:r2);return;}}}}}
+  /* v19: nothing usable from the last frame, at a silhouette: take one side of it, not a blend (blends between solid pixels read as dots) */
+  if(d2>d*1.15+1.){float cut=sqrt(d*d2);vec4 w=vec4((1.-f.x)*(1.-f.y),f.x*(1.-f.y),(1.-f.x)*f.y,f.x*f.y),k=step(vec4(D(s00.a),D(s10.a),D(s01.a),D(s11.a)),vec4(cut));
+    float nw=dot(w,k);bool near=nw>=0.5;w*=near?k:1.-k;float q=max(dot(w,vec4(1)),1e-4);
+    o=vec4((s00.rgb*w.x+s10.rgb*w.y+s01.rgb*w.z+s11.rgb*w.w)/q,near?r:r2);return;}
+  o=vec4(sp.rgb,r);
 }`;
 // v18 tiling noise volumes for the clouds, drawn one Z slice at a time (see updateCloudNoise). Every lattice cell is wrapped
 // to its period before hashing, so the volumes repeat exactly. uK 0 = 128^3 base shapes, 1 = 64^3 detail.
@@ -2288,7 +2321,11 @@ function updateBake(now){
   // rebake one layer per frame (no single long GPU stall), then switch the cache on
   // v16: two layers per frame while booting, four when frames are quick (nothing else needs the GPU then)
   if(!bakeOK){if(now-terrainChangeT<200)return;for(let n=booting?(gpuT.iv<24?4:2):1;n>0&&!bakeOK;n--){const k=bakeNext++;bakeLevel(k,snapC(k,cx),snapC(k,cz));if(bakeNext>=BL){bakeNext=0;bakeOK=true;bakeGen++;markDirty()}}return}
-  for(let k=0;k<BL;k++){const E=BE0*2**k;if(Math.max(Math.abs(cx-bakeL[k*4]),Math.abs(cz-bakeL[k*4+1]))>E*.125){bakeLevel(k,snapC(k,cx),snapC(k,cz));break}}
+  /* v19: the layer that lags most first, and every one that lags too far for bakePick (E/6) in this very frame. It used to be the first in
+     the list, one per frame: in fast flight layer 0 took every turn, the others fell behind, and the land smeared into stripes */
+  let w=-1,wr=.125;const far=[];
+  for(let k=0;k<BL;k++){const r=Math.max(Math.abs(cx-bakeL[k*4]),Math.abs(cz-bakeL[k*4+1]))/(BE0*2**k);if(r>.155)far.push(k);else if(r>wr){wr=r;w=k}}
+  if(!far.length&&w>=0)far.push(w);for(const k of far)bakeLevel(k,snapC(k,cx),snapC(k,cz));
 }
 
 /* ---------------- v17 cloud shadow map upkeep ---------------- */
@@ -2313,7 +2350,8 @@ function updateCloudMap(){
   const bad=r=>{if(!r)return true;const w=win(r);return Math.max(Math.abs(w[0]-want[0]),Math.abs(w[1]-want[1]))>CE*.08||w[2]<CE*.8||w[2]>CE*1.25};
   if(!cm.job&&bad(cm.raw)){const e=CE*k,g=e/CN*8;cm.job={x:Math.round((want[0]*k+CQ0[0])/g)*g,z:Math.round((want[1]*k+CQ0[1])/g)*g,e,n:0}}   // snapped to whole texels: a new window repeats the old values
   let fresh=false;
-  if(cm.job){const J=cm.job,T=cmRaw[1-cm.cur],w=win(J);let n=cm.raw?1:CM_PARTS;
+  if(cm.job){const J=cm.job,T=cmRaw[1-cm.cur],w=win(J);let n=cm.raw&&!(r=>Math.max(Math.abs(r[0]-want[0]),Math.abs(r[1]-want[1]))>CE*.3)(win(cm.raw))?1:CM_PARTS;   /* (v19: after a jump, at once) */
+   
     gl.bindFramebuffer(gl.FRAMEBUFFER,T.f);gl.viewport(0,0,CN,CN);gl.useProgram(P_CMAP[0].prog);setUniforms(P_CMAP[0],{res:[CN,CN],noBake:true,frame:frameNo++});
     gl.uniform4f(U(P_CMAP[0],'uBakeDst'),w[0],w[1],w[2],0);gl.enable(gl.SCISSOR_TEST);
     for(;n>0;n--){gl.scissor(0,J.n*CN/CM_PARTS,CN,CN/CM_PARTS);gl.drawArrays(gl.TRIANGLES,0,3);J.n++}
@@ -2383,7 +2421,7 @@ function updateGi(now,moving){
   if(!bakeOK||booting||!ok(P_GIR)||!ok(P_GIG)||!ok(P_GIF))return;   // (the map in use stays while the land is being re-cached)
   if(!gi.tasks.length){
     const key=giKey(),full=key!==gi.key;let any=-1;
-    for(let k=0;k<4;k++){const E=giCurL[k*4+2]||1;if(!gi.ok||Math.max(Math.abs(S.cam.pos[0]-giCurL[k*4]),Math.abs(S.cam.pos[2]-giCurL[k*4+1]))>E*.125){any=k;if(full)giNewL.set([...giCentre(k),0],k*4);else break}}
+    let wr=.125;for(let k=0;k<4;k++){const r=gi.ok?Math.max(Math.abs(S.cam.pos[0]-giCurL[k*4]),Math.abs(S.cam.pos[2]-giCurL[k*4+1]))/(giCurL[k*4+2]||1):9+k;if(r>.125){if(full)giNewL.set([...giCentre(k),0],k*4);if(r>wr){wr=r;any=k}}}   /* (v19: the one that lags most) */
     gi.any=any;if(full){gi.run=key;for(let k=3;k>=0;k--)gi.tasks.push(()=>giSunlit(k));for(let k=0;k<4;k++)for(let j=0;j<GIS;j++)gi.tasks.push(Object.assign(()=>giGather(k,j),{P:P_GIG}));
       if(gi.ok)for(let i=GF;i>0;i--)gi.tasks.push(()=>{for(let k=0;k<4;k++)giFade(k,1/i);markDirty()});
       else gi.tasks.push(()=>{for(let k=0;k<4;k++)giFade(k,1);gi.ok=true});
@@ -2550,7 +2588,7 @@ function displayPass(T,fb,w,h,sx,sy,raw){
   gl.uniform1f(U(P_DISP,'uDenoise'),raw?0:dispDenoise);gl.uniform1i(U(P_DISP,'uDither'),sharp?0:1);
   gl.drawArrays(gl.TRIANGLES,0,3);
   if(sharp){gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.useProgram(P_RCAS.prog);gl.bindTexture(gl.TEXTURE_2D,sharpT.t);gl.uniform1i(U(P_RCAS,'uTex'),0);
-    gl.uniform1f(U(P_RCAS,'uSharp'),RCAS_SHARP);gl.drawArrays(gl.TRIANGLES,0,3)}
+    gl.uniform1f(U(P_RCAS,'uSharp'),RCAS_SHARP*(liveR&&accN===0?.6:1));gl.drawArrays(gl.TRIANGLES,0,3)}
 }
 let dispScale=[1,1],refineScale=1,strip=0,stripN=1,estFullMs=40;
 /* v13 live reprojection (see FS_REPRO) */
@@ -2576,9 +2614,9 @@ function denoiseFor(n){return S.render.denoise?clamp(1-n/24,0,1):0}
 // resolution and refining work per frame follow what the GPU really costs (the frame interval alone can't show
 // headroom on a vsynced display). Without the extension, the frame interval steers it with a learned ceiling.
 const extT=gl.getExtension('EXT_disjoint_timer_query_webgl2');
-const LIVE_BUDGET=11,REF_BUDGET=14,STRIP_BUDGET=30;   // GPU ms per frame: live and multi-sample frames fit one 60 Hz frame;
+const LIVE_BUDGET=6.5,LIVE_BASE=1.3,REF_BUDGET=14,STRIP_BUDGET=30;   // GPU ms per frame: live and multi-sample frames fit one 60 Hz frame;
                                                       // a slow GPU's strips keep v7's ~30 ms (two frames, less overhead)
-const gpuT={q:[],free:[],act:null,live:0,ref:0,bad:0,good:0,ok:false,off:false,iv:16};
+const gpuT={lv:[],q:[],free:[],act:null,live:0,ref:0,bad:0,good:0,ok:false,off:false,iv:16};
 function gpuBegin(){if(!extT||gpuT.off||gpuT.act||gpuT.q.length>5)return;const q=gpuT.free.pop()||gl.createQuery();gl.beginQuery(extT.TIME_ELAPSED_EXT,q);gpuT.act={q}}
 function gpuEnd(info){if(!gpuT.act)return;gl.endQuery(extT.TIME_ELAPSED_EXT);gpuT.act.info=info;gpuT.q.push(gpuT.act);gpuT.act=null}
 function gpuPoll(){if(!extT)return;const disj=gl.getParameter(extT.GPU_DISJOINT_EXT);
@@ -2586,12 +2624,28 @@ function gpuPoll(){if(!extT)return;const disj=gl.getParameter(extT.GPU_DISJOINT_
     const ms=disj?0:gl.getQueryParameter(e.q,gl.QUERY_RESULT)/1e6;gpuT.free.push(e.q);const I=e.info;if(disj||!I||I.skip||!(ms>0))continue;
     // GPU work can't take much longer than the frames it ran in; software renderers report wall-clock time instead,
     // so after a few impossible readings fall back to pacing by the frame interval
-    if(ms>gpuT.iv*1.6+6){if(++gpuT.bad>=4){gpuT.off=true;gpuT.ok=false;gpuT.live=gpuT.ref=0;gpuT.q.length=0;return}continue}gpuT.bad=Math.max(0,gpuT.bad-1);if(++gpuT.good>=6)gpuT.ok=true;   // trusted after a few sane readings
+    if(ms>gpuT.iv*1.6+6){if(++gpuT.bad>=40){   /* v19: 40, not 4: a few odd readings on a busy machine switched the timer off for good */gpuT.off=true;gpuT.ok=false;gpuT.live=gpuT.ref=0;gpuT.q.length=0;return}continue}gpuT.bad=Math.max(0,gpuT.bad-3);if(++gpuT.good>=6)gpuT.ok=true;   // trusted after a few sane readings
     // costs normalised to one full-resolution frame / sample, smoothed
     if(I.kind==='shad'){const c=ms/I.units;gpuT.shad=gpuT.shad?lerp(gpuT.shad,c,.2):c}
-    else if(I.kind==='live'){const c=ms/(I.scale*I.scale);gpuT.live=gpuT.live?lerp(gpuT.live,c,.35):c}
+    else if(I.kind==='live'){   /* v19: only the part that grows with the resolution, and the lower third of the last readings: other work on the machine only ever adds time */
+      gpuT.lv.push(Math.max(.2,ms-LIVE_BASE)/(I.scale*I.scale));if(gpuT.lv.length>30)gpuT.lv.shift();gpuT.live=[...gpuT.lv].sort((a,b)=>a-b)[Math.floor(gpuT.lv.length/3)]}
     else{const c=ms/I.strips*I.stripN/(I.rs*I.rs);gpuT.ref=gpuT.ref?lerp(gpuT.ref,c,.35):c}}}
-let spf=1,spfCeil=16,liveCeil=1,liveR=false;   // refining samples per frame (when one strip is the whole picture); fallback ceilings
+/* v19 pacing by the frame interval. A long frame is no proof that the picture is too expensive (the browser, another app or a hot
+   machine do that too), so a lower resolution is an experiment: if frames don't get shorter, the old one comes back and is left alone
+   for a while. Before, every hiccup cost resolution for good and the moving picture sank to 10 %.
+   k = share of the budget (with a GPU timer) or of the pixels (without one). */
+const pace={k:1,lo:.5,timer:true,v:[],probe:null,until:0,wait:8000,fix:0};
+function paceMode(timer){if(pace.timer===timer)return;Object.assign(pace,{timer,k:timer?1:.2,lo:timer?.5:.0144,v:[],probe:null,until:0,wait:8000})}
+function paceStep(ms,now){const P=pace;P.v.push(ms);if(P.v.length<(ms>60?4:14))return;
+  const med=P.v.sort((a,b)=>a-b)[P.v.length>>1];P.v=[];const p=P.probe;
+  if(p){
+    if(p.dir<0){if(med<p.med*.85){P.probe=null;P.wait=8000}else if(++p.n<3&&P.k>P.lo)P.k=Math.max(P.lo,P.k*.6);else{P.k=p.k;P.probe=null;P.until=now+P.wait;P.wait=Math.min(60000,P.wait*2)}}
+    else{P.probe=null;if(med>p.med*1.25){P.k=p.k;P.until=now+P.wait;P.wait=Math.min(60000,P.wait*2)}}
+    return}
+  if(now<P.until)return;
+  if(med>25&&P.k>P.lo){P.probe={dir:-1,med,k:P.k,n:0};P.k=Math.max(P.lo,P.k*.6)}
+  else if(med<20&&P.k<1){P.probe={dir:1,med,k:P.k};P.k=Math.min(1,P.k*1.2)}}
+let spf=1,spfCeil=16,liveR=false,liveN=0;   // refining samples per frame (when one strip is the whole picture); fallback ceilings
 function refStrips(){const c=gpuT.ok&&gpuT.ref?gpuT.ref*refineScale*refineScale:estFullMs*refineScale*refineScale;return clamp(Math.ceil(c/STRIP_BUDGET),1,32)}
 // a map that is about to appear would start the picture over: let it in first
 const arriving=()=>S.sky.cloudVol&&S.sky.cloudCover>.01&&!cloudReady()&&boot.pic||P_CMAP.some(P=>ok(P)&&!P.used)&&!P_CMAP.some(off)||!giOff()&&(ok(P_GIR)&&!P_GIR.used&&ok(P_GIG)&&ok(P_GIF)||gi.tasks.length>0&&!gi.ok);
@@ -2605,7 +2659,7 @@ function idleBuild(now){if(now-lastChange<1500||!boot.main()||P_ALL.some(P=>P.st
 function frame(now){
   requestAnimationFrame(frame);markGpu();
   frameK++;pollPrograms();pollPick();gpuPoll();
-  const dt=Math.min(.1,(now-lastT)/1000);lastT=now;
+  const rawMs=now-lastT,dt=Math.min(.1,rawMs/1000);lastT=now;
   if(rj){updateBake(now);updateShadow(now);updateCloudNoise(now);updateCloudMap();updateGi(now,true);updateRender(now,dt);updateRing(false);return}   // v11: a high-res render owns the GPU until it is done
   updateFly(dt);updateCamAnim(now);updateBrush(dt);updateErosion(now,dt);updateBake(now);updateShadow(now);updateCloudNoise(now);updateCloudMap();
   const moving=interacting||now-lastChange<150||flying();updateGi(now,moving);
@@ -2618,37 +2672,32 @@ function frame(now){
   const wait=bakeWanted()&&!bakeOK,LP=sceneProg(0,bakeOn()),live=moving||!boot.pic;if(LP.st===0&&(!booting||!wait))build(LP);
   if(live){if(ok(P_DISP)&&!(wait&&booting)&&can(LP)){
     // live: keep frames short by changing the resolution
-    const sMin=ok(P_REPRO)&&S.render.repro!==false?.1:.15;   // v13: with motion reuse a lower floor still looks sharp (the history fills in)
-    // v16: the resolution holds still unless the cost clearly calls for a change (a resolution that changes every frame
-    // makes the picture swim and shimmer): drop at once when over budget, climb in small steps only with clear headroom
-    if(gpuT.ok&&gpuT.live){const tg=clamp(Math.sqrt(LIVE_BUDGET/gpuT.live),sMin,1);
-      if(tg<scale*.95)scale=Math.max(tg,scale*.8);else if(tg>scale*1.1)scale=Math.min(tg/1.05,scale*1.05);}
-    else if(prevMoving){
-      // no GPU timer: a 60 Hz display reports ~16.7 ms even with headroom, so grow below 19 ms up to a learned ceiling.
-      // A single slow frame (a hiccup, GC) doesn't count: the smoothed interval has to agree.
-      // The ceiling is set just under the resolution that proved too slow, and creeps back up slowly (~2 %/s), so the
-      // live resolution settles instead of pumping between a slow and a fast level about once a second.
-      if(ms>45&&gpuT.iv>30){liveCeil=scale*.97;scale*=.75}else if(ms>26&&gpuT.iv>22){liveCeil=scale*.97;scale*=.9}
-      else if(ms<19&&gpuT.iv<19&&scale<liveCeil*.97)scale=Math.min(liveCeil,scale*1.04);
-      liveCeil=Math.min(1,liveCeil*1.0004);scale=clamp(scale,sMin,1)}
+    /* v16: the resolution holds still unless the cost clearly calls for a change (one that changes every frame makes the picture swim).
+       v19: never below a quarter (half after motion reuse), unless the GPU itself is measured to be too slow for even that */
+    liveN=prevMoving?liveN+1:0;const timer=gpuT.ok&&gpuT.live>0;paceMode(timer||!gpuT.off&&!!extT);if(liveN>4)paceStep(rawMs,now);
+    if(pace.fix)scale=pace.fix;
+    else if(timer){const lo=LIVE_BASE+gpuT.live*.0784>22?.12:.28,tg=clamp(Math.sqrt(LIVE_BUDGET*pace.k/gpuT.live),lo,1);
+      if(tg<scale*.88)scale=Math.max(tg,scale*.85);else if(tg>scale*1.15)scale=Math.min(tg/1.05,scale*1.04)}
+    else if(!pace.timer)scale=clamp(Math.sqrt(pace.k),.12,1);
+    else if(gpuT.iv>70&&liveN>4)scale=Math.max(.2,scale*.8);   /* no reading yet, and very slow */
     // v13: below ~60% resolution, draw a quarter of the pixels at twice the resolution and reproject the rest from the
     // previous live frame (same GPU cost, about twice as sharp while the view moves smoothly). v16: with hysteresis,
     // so a resolution near the threshold doesn't flip between the two looks.
     const useR=liveR=ok(P_REPRO)&&S.render.repro!==false&&scale<(liveR?.66:.56);let rw,rh,fr;
-    gpuBegin();
+    const timed=()=>gpuEnd({kind:'live',scale:fr});gpuBegin();   /* v19: times the marching only, not the fixed passes after it */
     if(useR){rw=Math.max(4,Math.round(W*Math.min(1,scale*2)));rh=Math.max(4,Math.round(H*Math.min(1,scale*2)));const aw=Math.ceil(rw/2),ah=Math.ceil(rh/2);
       if(!liveA||liveA.w<aw||liveA.h<ah){freeTarget(liveA);liveA=makeTarget(Math.ceil(W/2)+1,Math.ceil(H/2)+1,ACC_FMT,gl.NEAREST)}
       const ph=PHASES[livePh=(livePh+1)%4];
       const pre=prePass(rw,rh,PC*2);
-      scenePass(liveA,acc[1-cur],aw,ah,0,1,{hist:liveHist,hideSel:hide,pre,preCell:PC*2,res:[rw,rh],sub:[2,ph[0],ph[1]]});
-      reproPass(acc[cur],acc[1-cur],rw,rh,aw,ah,ph);fr=Math.sqrt(aw*ah/(W*H))}
+      scenePass(liveA,acc[1-cur],aw,ah,0,1,{hist:liveHist,hideSel:hide,pre,preCell:PC*2,res:[rw,rh],sub:[2,ph[0],ph[1]]});fr=Math.sqrt(aw*ah/(W*H));timed();
+      reproPass(acc[cur],acc[1-cur],rw,rh,aw,ah,ph)}
     else{rw=Math.max(2,Math.round(W*scale));rh=Math.max(2,Math.round(H*scale));
       const pre=prePass(rw,rh);
-      scenePass(acc[cur],acc[1-cur],rw,rh,0,1,{hist:liveHist,hideSel:hide,pre});fr=rw/W}
+      scenePass(acc[cur],acc[1-cur],rw,rh,0,1,{hist:liveHist,hideSel:hide,pre});fr=rw/W;timed()}
     liveHist={cam:JSON.parse(JSON.stringify(S.cam)),w:rw,h:rh};
     dispScale=[rw/W,rh/H];accN=0;strip=0;preValid=false;refineScale=Math.min(1,Math.max(scale*1.3,rw/W));   /* v16: never refine below the resolution the moving frame just showed (no blurry first still) */if(prevMoving)estFullMs=Math.max(8,ms*2.5/(fr*fr));
     dispDenoise=0;displayPass(acc[cur],null,W,H,dispScale[0],dispScale[1]);cur=1-cur;
-    gpuEnd({kind:'live',scale:fr});boot.pic=true}
+    boot.pic=true}
   }else if(accN<refineTarget()){if(!wait&&!booting&&!arriving()&&refineOK()){
     liveHist=null;   // the accumulation targets now hold refining samples, not a live frame
     // refine in place. A slow GPU renders a few horizontal strips per frame, so the interface never freezes;
@@ -2775,16 +2824,32 @@ function orbit(dx,dy,pivot){const c=S.cam;const th=dx*.005;let v=sub(c.pos,pivot
   let al=-dy*.005;const np=clamp(c.pitch+al,-1.45,1.45);al=np-c.pitch;c.pitch=np;const r=camBasis(c).r;v=rodrigues(v,r,al);c.pos=add(pivot,v);clampCam()}
 function pan(dx,dy,dist){const C=camBasis(S.cam);const k=dist*.0016;S.cam.pos=add(S.cam.pos,add(mul(C.r,-dx*k),mul(C.u,dy*k)));clampCam()}
 const keys=new Set();
-function flying(){for(const k of ['KeyW','KeyA','KeyS','KeyD','KeyQ','KeyE','ArrowLeft','ArrowRight','ArrowUp','ArrowDown'])if(keys.has(k))return true;return false}
-function updateFly(dt){if(!flying())return;const c=S.cam,C=camBasis(c);const agl=Math.max(1,c.pos[1]-groundY(c.pos[0],c.pos[2]));
-  const sp=clamp(agl*1.4,25,2500)*(keys.has('ShiftLeft')||keys.has('ShiftRight')?4:1)*dt;
-  let m=[0,0,0];if(keys.has('KeyW'))m=add(m,C.f);if(keys.has('KeyS'))m=sub(m,C.f);if(keys.has('KeyD'))m=add(m,C.r);if(keys.has('KeyA'))m=sub(m,C.r);
-  if(keys.has('KeyE'))m=add(m,[0,1,0]);if(keys.has('KeyQ'))m=sub(m,[0,1,0]);
-  c.pos=add(c.pos,mul(m,sp));
-  if(keys.has('ArrowLeft'))c.yaw-=1.4*dt;if(keys.has('ArrowRight'))c.yaw+=1.4*dt;if(keys.has('ArrowUp'))c.pitch+=1*dt;if(keys.has('ArrowDown'))c.pitch-=1*dt;
-  clampCam();camAnim=null;markDirty();scheduleSave();tedDirty=true}
+const FLYK=['KeyW','KeyA','KeyS','KeyD','KeyQ','KeyE','ArrowLeft','ArrowRight','ArrowUp','ArrowDown'];
+/* v19 flight: the camera has speed and turning rates of its own that ease toward what the keys ask for, so it sets off, banks into turns
+   and glides to a stop. Speed grows gently with height over the land (it used to be 1.4 x the height per second, 5.6 x with Shift: climbing
+   ran away exponentially, 8 km up in two seconds, and near the ground it crawled). A ceiling above the clouds, and a cushion over the land. */
+const fly={on:false,v:[0,0,0],yaw:0,pitch:0,alt:0,k:1};
+const flyKeys=()=>FLYK.some(k=>keys.has(k)),flying=()=>fly.on||flyKeys(),flyTop=()=>Math.max(2600,S.sky.cloudHeight+S.sky.cloudThick+900);
+function stopFly(){fly.on=false;fly.v=[0,0,0];fly.yaw=fly.pitch=0}
+function updateFly(dt){
+  const any=flyKeys();if(!any&&!fly.on)return;const c=S.cam,has=k=>keys.has(k)?1:0,ease=t=>1-Math.exp(-dt/t);
+  const g0=groundY(c.pos[0],c.pos[2]),agl=Math.max(0,c.pos[1]-g0);if(!fly.on){stopFly();fly.on=true;fly.alt=agl}
+  fly.alt+=(agl-fly.alt)*ease(.6);
+  const cruise=clamp(45+.45*fly.alt,45,900)*fly.k*(has('ShiftLeft')||has('ShiftRight')?3:1),C=camBasis(c);
+  let m=add(mul(C.f,has('KeyW')-has('KeyS')),mul(C.r,has('KeyD')-has('KeyA')));const l=len(m);if(l>1)m=mul(m,1/l);m=add(m,[0,.6*(has('KeyE')-has('KeyQ')),0]);
+  const go=m[0]||m[1]||m[2],e=ease(go?.26:.16);fly.v=fly.v.map((v,i)=>v+(m[i]*cruise-v)*e);
+  const top=flyTop();if(fly.v[1]>0)fly.v[1]=Math.min(fly.v[1],Math.max(0,top-c.pos[1])*1.5);
+  const zoom=clamp(c.fov/55,.2,1.3),ty=1.15*zoom*(has('ArrowRight')-has('ArrowLeft')),tp=.8*zoom*(has('ArrowUp')-has('ArrowDown'));
+  fly.yaw+=(ty-fly.yaw)*ease(ty?.18:.11);fly.pitch+=(tp-fly.pitch)*ease(tp?.18:.11);
+  c.yaw+=fly.yaw*dt;c.pitch+=fly.pitch*dt;c.pos=add(c.pos,mul(fly.v,dt));
+  const sp=len(fly.v);
+  if(sp>2){   /* look where the flight is heading and rise over it in time, instead of bumping along 2.5 m above the ground */
+    let g=-1e9;for(const t of [0,.25,.6])g=Math.max(g,groundY(c.pos[0]+fly.v[0]*t,c.pos[2]+fly.v[2]*t));
+    const want=g+(has('KeyQ')?3:10)*Math.min(1,sp/30),d=want-c.pos[1];if(d>0){c.pos[1]+=d*ease(.16);if(fly.v[1]<0)fly.v[1]*=1-ease(.1)}}
+  clampCam();if(any)camAnim=null;markDirty();scheduleSave();tedDirty=true;
+  if(!any&&sp<Math.max(.5,cruise*.015)&&Math.abs(fly.yaw)+Math.abs(fly.pitch)<.006)stopFly()}
 let camAnim=null;
-function animateCamTo(to){camAnim={from:JSON.parse(JSON.stringify(S.cam)),to,t0:performance.now()}}
+function animateCamTo(to){stopFly();camAnim={from:JSON.parse(JSON.stringify(S.cam)),to,t0:performance.now()}}
 function updateCamAnim(now){if(!camAnim)return;const k=clamp((now-camAnim.t0)/650,0,1),e=k<.5?2*k*k:1-Math.pow(-2*k+2,2)/2;const a=camAnim.from,b=camAnim.to;
   let dy=b.yaw-a.yaw;dy=Math.atan2(Math.sin(dy),Math.cos(dy));
   S.cam.pos=a.pos.map((v,i)=>lerp(v,b.pos[i],e));S.cam.yaw=a.yaw+dy*e;S.cam.pitch=lerp(a.pitch,b.pitch,e);if(b.fov)S.cam.fov=lerp(a.fov,b.fov,e);
@@ -2876,11 +2941,11 @@ cv.addEventListener('contextmenu',e=>e.preventDefault());
 let focusPick=false;
 cv.addEventListener('pointerdown',e=>{
   if(focusPick&&e.button===0){focusPick=false;cv.style.cursor='default';const pk=pick(toNDC(e));if(pk.id!==-1){S.cam.focus=Math.round(len(sub(pk.p,S.cam.pos)));if(S.cam.aperture<=0)S.cam.aperture=1;refreshLabValues();markDirty();scheduleSave();toast('Focused at '+S.cam.focus+' m')}return}
-  cv.focus({preventScroll:true});cv.setPointerCapture(e.pointerId);pointers.set(e.pointerId,[e.clientX,e.clientY]);camAnim=null;
+  cv.focus({preventScroll:true});cv.setPointerCapture(e.pointerId);pointers.set(e.pointerId,[e.clientX,e.clientY]);camAnim=null;if(!flyKeys())stopFly();
   if(pointers.size===2){const [a,b]=[...pointers.values()];ptr={mode:'pinch',d:Math.hypot(a[0]-b[0],a[1]-b[1]),mx:(a[0]+b[0])/2,my:(a[1]+b[1])/2};interacting=true;return}
   const ndc=toNDC(e),rd=rayDir(ndc);const L=derived();
   let mode='orbit',extra={};
-  if(e.button===2)mode='look';
+  if(e.button===2||flyKeys())mode='look';   /* v19: dragging while flying looks around */
   else if(e.button===1)mode='pan';
   else if(S.sun.el>-3&&dot(rd,L.dir)>Math.cos(5*D2R)){mode='sun';toast('Dragging the sun')}
   else if(S.brush.mode!=='off'&&lab==='terrain'){const pk=pick(ndc);if(pk.id>=0||pk.id===-2){mode='brush';if(ero)finishErosion();pendingHmap=hmap.slice();stroke={x:pk.p[0],z:pk.p[2],flat:terrainH(pk.p[0],pk.p[2],6),active:true}}else mode='orbit'}
@@ -2905,7 +2970,7 @@ cv.addEventListener('pointermove',e=>{
   if(!ptr.moved)return;
   const ndc=toNDC(e);
   switch(ptr.mode){
-    case 'orbit':orbit(dx,dy,ptr.pivot);break;
+    case 'orbit':if(!flyKeys()){orbit(dx,dy,ptr.pivot);break}   /* (a key pressed during a drag: look around from here) */
     case 'look':S.cam.yaw+=dx*.003;S.cam.pitch=clamp(S.cam.pitch-dy*.003,-1.5,1.5);break;
     case 'pan':pan(dx,dy,ptr.dist);break;
     case 'sun':{const rd=rayDir(ndc);S.sun.el=clamp(Math.asin(clamp(rd[1],-1,1))/D2R,-2,89);S.sun.az=((Math.atan2(rd[0],-rd[2])/D2R)+360)%360;if(lab==='sky')drawSunball();break}
@@ -2939,7 +3004,9 @@ function hover(e){const now=performance.now();if(now-hoverT<30)return;hoverT=now
 cv.addEventListener('pointerleave',()=>{hoverPick=null;if(brushHover){brushHover=false;markDirty()}});
 function wheelPick(ndc){const h=hoverPick;if(h&&performance.now()-h.t<400&&Math.abs(h.ndc[0]-ndc[0])<.01&&Math.abs(h.ndc[1]-ndc[1])<.01)return h.pk;
   const pk=pick(ndc);hoverPick={ndc,pk,t:performance.now()};return pk}
-cv.addEventListener('wheel',e=>{e.preventDefault();camAnim=null;const ndc=toNDC(e);
+cv.addEventListener('wheel',e=>{e.preventDefault();camAnim=null;
+  if(flyKeys()){fly.k=clamp(fly.k*Math.exp(-clamp(e.deltaY,-60,60)*.004),.25,4);toast('Flying speed × '+fly.k.toFixed(1));return}
+  stopFly();const ndc=toNDC(e);
   if(S.brush.mode!=='off'&&lab==='terrain'&&e.altKey){S.brush.radius=clamp(S.brush.radius*(e.deltaY<0?1.1:1/1.1),8,400);markDirty();tedDirty=true;return}
   const f=Math.exp(-clamp(e.deltaY,-200,200)*.0012);
   const lt=lightAt(e);if(lt&&lt.uid===S.sel){lt.range=clamp(lt.range*f,10,6000);repack();markDirty();commitSoon();if(lab==='object')refreshLabValues();return}
@@ -2960,15 +3027,15 @@ addEventListener('keydown',e=>{
   if(mod&&e.code==='KeyY'){e.preventDefault();doRedo();return}
   if(mod&&e.code==='KeyD'){e.preventDefault();duplicateSel();return}
   if(mod)return;
-  if(tag==='input')return;
+  if(tag==='input'&&!/^(Key[WASDQE]|Shift.*)$/.test(e.code))return;   /* v19: flying works right after touching a slider (the arrows stay the slider's) */
   if(e.code==='Delete'||e.code==='Backspace'){deleteSel();return}
   if(e.code==='Escape'){if(!$('#modal').classList.contains('hide'))closeModal();else if(S.sel!==-1)select(-1);else closeLab();return}
   if(e.code==='KeyH'){document.body.classList.toggle('noui');return}
   if(e.code==='KeyR'){const o=selected();if(o&&isSdf(o)){o.rot=(o.rot+(e.shiftKey?-15:15)+360)%360;repack();markDirty();commitSoon()}return}
   if(/^Digit[1-6]$/.test(e.code)){const i=+e.code.slice(5)-1;const d=S.dots.cams[i];if(d)animateCamTo(d.cam);return}
-  keys.add(e.code);if(flying())e.preventDefault();
+  keys.add(e.code);if(flyKeys())e.preventDefault();
 });
-addEventListener('keyup',e=>keys.delete(e.code));
+addEventListener('keyup',e=>{if(/^(Meta|Control)/.test(e.code))keys.clear();else keys.delete(e.code)});   /* (macOS sends no keyup for keys let go while Cmd is down: they used to stick) */
 addEventListener('blur',()=>keys.clear());
 
 /* ---------------- undo / autosave ---------------- */
@@ -3354,7 +3421,7 @@ function buildRender(b){
     el('p',{class:'note',text:'Your scene autosaves in this browser. Copy scene puts a JSON file on the clipboard (painted terrain included) to keep or share.'})));
 }
 function buildHelp(b){
-  const rows=[['Left-drag','Orbit around the point you grab'],['Right-drag','Look around in place'],['Shift-drag / middle','Pan'],['Scroll','Zoom toward the cursor'],['W A S D · Q E','Fly · Shift to go faster'],['Arrow keys','Turn'],['Drag the sun','Move the sun across the sky'],
+  const rows=[['Left-drag','Orbit around the point you grab'],['Right-drag','Look around in place'],['Shift-drag / middle','Pan'],['Scroll','Zoom toward the cursor'],['W A S D · Q E','Fly · Shift to go faster · drag to look around · scroll to change speed'],['Arrow keys','Turn'],['Drag the sun','Move the sun across the sky'],
     ['Click object','Select it; drag to slide it over the land'],['Scroll on selection','Scale it (a light: its reach)'],['Shift-drag selection','Lift or sink it'],['R / Shift+R','Rotate selection'],['Ctrl+D · Del','Duplicate · delete'],['Ctrl+Z · Ctrl+Shift+Z','Undo · redo'],['Memory dots','Click empty to save, click to recall, Shift-click to overwrite, right-click to clear'],['1–6','Recall camera dots'],['H','Hide the interface'],['Render lab','Render image: any size up to 8192 px, PNG, 16-bit PNG or EXR · Esc cancels a render'],['Click to focus','Then click the spot that should be sharp (depth of field)']];
   const t=el('table');rows.forEach(r=>t.append(el('tr',{},el('td',{text:r[0]}),el('td',{text:r[1]}))));
   b.append(section('Controls',el('div',{id:'help'},t)));
@@ -3400,7 +3467,7 @@ let ringLast='';
 function updateRing(moving){const m=refineTarget();const done=refineScale>=1&&accN>=m;const k=!boot.pic||!boot.main()?boot.frac():moving?0:refineScale<1?refineScale*.6+.4*accN/m:accN/m;let t;
   if(rj){t=`Rendering ${Math.round((rj.f||0)*100)}%`;if(t!==ringLast){$('#ringt').textContent=t;$('#ringc').setAttribute('stroke-dashoffset',(53.4*(1-(rj.f||0))).toFixed(1));ringLast=t}return}
   if(!boot.pic||(!moving&&accN===0&&refineScale<=1&&!ok(sceneProg(1,bakeOn()))&&!off(sceneProg(1,bakeOn())))){t='Preparing…'}
-  else if(exportPending)t=`Rendering ${accN}/${m}`;else if(moving)t=`Live · ${Math.round(scale*100)}%`;else if(refineScale<1)t=`Sharpening · ${Math.round(refineScale*100)}%`;else if(!done)t=`Refining ${accN}/${m}`;else t='Ready';
+  else if(exportPending)t=`Rendering ${accN}/${m}`;else if(moving)t=`Live · ${Math.round(Math.min(1,scale*(liveR?2:1))*100)}%`;else if(refineScale<1)t=`Sharpening · ${Math.round(refineScale*100)}%`;else if(!done)t=`Refining ${accN}/${m}`;else t='Ready';
   if(t!==ringLast){$('#ringt').textContent=t;$('#ringc').setAttribute('stroke-dashoffset',(53.4*(1-k)).toFixed(1));ringLast=t}}
 
 /* ---------------- export / files ---------------- */
@@ -3640,7 +3707,7 @@ window.__mesa={bench,hm:{export:exportHeightmap,import:importHeightmap,decodePNG
   set:(path,v)=>{const ks=path.split('.');let o=S;while(ks.length>1)o=o[ks.shift()];o[ks[0]]=v;changed();return v},
   terrainH:(x,z,o)=>terrainH(x,z,o),runFilter,select,
   render:{start:(o={})=>{Object.assign(S.render.out,o);startRender();return outDims()},cancel:cancelRender,state:()=>rj?{state:rj.state,f:rj.f||0,ti:rj.ti,tiles:rj.tiles.length,k:rj.k}:null,last:()=>window.__mesaLast||null,dims:outDims,estimate:outEstimate,toHalf},
-  info:()=>({picture:boot.pic,built:boot.main(),gi:giReady(),bakeAvailable:!off(P_BAKE),bakeOK,shadowMap:shadOK,bakeFloat32:!!extFL,acc32:acc[0]&&W*H<=5e6&&!!extFL,adaptive:S.render.adaptive!==false&&!!extF,prepassAvailable:!off(P_PREB),pickAsync:!off(P_PICK),lite:LITE,gpu:gpuName(),stripN,scale,refineScale,spf,gpuLive:gpuT.live,gpuRef:gpuT.ref,timer:!!extT&&!gpuT.off,repro:!off(P_REPRO)&&S.render.repro!==false})};
+  info:()=>({picture:boot.pic,built:boot.main(),gi:giReady(),bakeAvailable:!off(P_BAKE),bakeOK,shadowMap:shadOK,bakeFloat32:!!extFL,acc32:acc[0]&&W*H<=5e6&&!!extFL,adaptive:S.render.adaptive!==false&&!!extF,prepassAvailable:!off(P_PREB),pickAsync:!off(P_PICK),lite:LITE,gpu:gpuName(),stripN,scale,refineScale,spf,gpuLive:gpuT.live,gpuRef:gpuT.ref,timer:!!extT&&!gpuT.off,pace:pace.k,repro:!off(P_REPRO)&&S.render.repro!==false})};
 }
 </script>
 </body>

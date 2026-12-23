@@ -14,7 +14,7 @@ await p.waitForFunction(()=>{const i=__mesa.info();return i.bakeOK&&i.shadowMap}
 // clouds off: they would hide the terrain's own shadow; frames stepped by hand, so each is one upkeep tick + one live frame
 const r=await p.evaluate(async({N,step,axis})=>{const S=__mesa.S();S.sky.cloudCover=0;const cv=document.querySelector('#view'),shots=[],diffs=[];let prev=null;
   const c=document.createElement('canvas');c.width=640;c.height=400;const x=c.getContext('2d',{willReadFrequently:true});
-  for(let i=0;i<N+16;i++){await new Promise(r=>requestAnimationFrame(r));__get('scale=1');__get('liveCeil=1');
+  for(let i=0;i<N+16;i++){await new Promise(r=>requestAnimationFrame(r));__get('scale=1');__get("typeof pace!=='undefined'?pace.fix=1:liveCeil=1");
     if(i>=2&&i<N+2){if(axis==='az')S.sun.az+=step;else S.sun.el=Math.max(-20,S.sun.el-step);}
     __mesa.markDirty();await new Promise(r=>requestAnimationFrame(r));
     x.drawImage(cv,0,0,640,400);const d=x.getImageData(0,0,640,400).data;let s=0;if(prev){for(let q=0;q<d.length;q+=4)s+=Math.abs(d[q+1]-prev[q+1]);diffs.push(+(s/256000).toFixed(2))}prev=d;
