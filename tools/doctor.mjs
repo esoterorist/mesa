@@ -67,6 +67,9 @@ function seams(a,w,h){const out=[];for(const v of [0,1]){const N=v?w:h,M=v?h:w,g
   for(let k=3;k<N-4;k++){const nb=(Math.abs(g[k-2]-0)+Math.abs(g[k-1])+Math.abs(g[k+1])+Math.abs(g[k+2]))/4;if(Math.abs(g[k])>1.5+4*nb&&c[k]>.8)out.push({v,k,step:g[k]})}}return out}
 /* stair steps in something that should be smooth: how much of the gradient sits in few, abrupt pixels, live against still */
 function stairs(a,w,h){let s1=0,s2=0,s4=0;for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){const q=y*w+x,d=a[q-w]-2*a[q]+a[q+w],e=a[q-1]-2*a[q]+a[q+1],z=Math.abs(d)-Math.abs(e);s1+=Math.abs(e)+.05;s2+=Math.max(0,z);s4++}return s2/s1}
+/* ragged or streaky edges: blocks where the moving picture has far more pixel-to-pixel jitter than the finished one */
+function ragged(a,b,w,h,n=12){let bad=0,tot=0,W={r:0,x:0,y:0};const J=(q,k)=>Math.abs(2*q[k]-q[k-1]-q[k+1])+Math.abs(2*q[k]-q[k-w]-q[k+w]);
+  for(let y=1;y+n<h;y+=n)for(let x=1;x+n<w;x+=n){let s=0,t=0;for(let j=0;j<n;j++)for(let i=0;i<n;i++){const k=(y+j)*w+x+i;s+=J(a,k);t+=J(b,k)}s/=n*n;t/=n*n;if(s>4||t>4)tot++;if(t>s*1.6+6){bad++;const r=t-s;if(r>W.r)W={r,x:x+n/2,y:y+n/2}}}return {...W,bad,tot}}
 const crop=async(s,x,y,n=96)=>{x=Math.max(0,Math.min(s.w-n,Math.round(x-n/2)));const yy=Math.max(0,Math.min(s.h-n,Math.round(s.h-y-n/2)));return sharp(await s.png()).extract({left:x,top:yy,width:Math.min(n,s.w),height:Math.min(n,s.h)}).resize(288,288,{kernel:'nearest'}).png().toBuffer()};
 
 /* ---------- checks on a world: returns the symptoms, so the same code serves fixed scenes, random worlds and the narrowing-down ---------- */
@@ -78,6 +81,7 @@ async function symptoms(p,o={}){
   const m0=meanOf(LH(lv)),m1=meanOf(A),d=(m0/m1-1)*100;if(Math.abs(d)>3)add('moving vs still brightness',Math.abs(d)>8?'BUG':'LOOK',`the moving picture is ${d.toFixed(1)} % ${d>0?'brighter':'darker'} than the still one`,lv);
   const wb=worstBlock(b,a,w,h);if(Math.abs(wb.d)>16)add('moving vs still shape',Math.abs(wb.d)>40?'BUG':'LOOK',`a patch differs by ${wb.d.toFixed(0)}/255 between moving and still`,lv,[wb.x+12,wb.y+12]);
   const up=specks(A,w,h,true),dn=specks(A,w,h,false);if(up.n>4)add('fireflies','LOOK',`${up.n} lone bright pixels, the worst ${up.worst.toFixed(1)}x its surroundings`,st,up.at);if(dn.n>4)add('dark specks','LOOK',`${dn.n} lone dark pixels`,st,dn.at);
+  const rg=ragged(a,b,w,h);if(rg.bad>=3&&rg.bad>rg.tot*.06)add('ragged edges while moving','LOOK',`${rg.bad} of ${rg.tot} detailed patches are much rougher in the moving picture`,lv,[rg.x,rg.y]);
   const r=stairs(b,w,h)/Math.max(stairs(a,w,h),.02);if(r>1.6&&stairs(b,w,h)>.25)add('slices while moving','LOOK',`horizontal stair steps in the moving picture (${r.toFixed(1)}x the still one)`,lv);
   for(const [n,s,L] of [['still',st,a],['moving',lv,b]]){const hz=(1-Math.tan(cam.p)/Math.tan(cam.f/2))*h/2,q=seams(L,w,h).filter(z=>z.v||!p.sky||Math.abs(z.k-hz)>h*.06);   /* without land the horizon itself is a line */
     if(q.length)add('line across the picture '+n,'BUG',`${q[0].v?'column':'row'} ${q[0].k}: a step of ${q[0].step.toFixed(1)}/255 all the way across`,s,q[0].v?[q[0].k,h/2]:[w/2,q[0].k])}
@@ -172,6 +176,7 @@ const PLANTS=[
   ['uniform never set','lint',s=>s.replace("gl.uniform1f(U(p,'uCloudSoft'),K.cloudSoft);",''),/uCloudSoft/],
   ['noise in moving frames','steady',s=>s.replace(/hq\?ldSample\(4\)\.y:0\.5/,'rnd()'),/noise while moving/],
   ['grain in stills','steady',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(HQ&&rnd()<0.5)return vec4(0.);'),/grain/],
+  ['ragged moving edges','scene',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(!HQ)rd=normalize(rd+vec3(0.02*sin(gl_FragCoord.y*2.9),0.,0.));'),/ragged/],
   ['NaN in the clouds','scene',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(rd.y>0.2&&rd.y<0.24)return vec4(sqrt(-rd.y));'),/broken pixels/],
   ['moving frames too bright','scene',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(!HQ)return vec4(uSunCol,0.5);'),/moving vs still/],
   ['tile offset forgotten','tiles',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(gl_FragCoord.x<30.)return vec4(0.);'),/tiles/],
