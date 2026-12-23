@@ -562,8 +562,9 @@ int rayMask(vec3 ro,vec3 rd,float cone){int m=0;
   return m;}
 #ifndef PREPASS
 // t0: a distance known to be empty along this ray (from the cone prepass), so the march can start there
+float gDrop=0.;   /* v17: a march that ran out of steps in thin air above the ground: how far below it the ground lies */
 vec2 march(vec3 ro,vec3 rd,float tmax,int steps,bool hq,float t0){
-  float t=t0;
+  float t=t0,ta=t0,tb=0.,db=0.;int nb=0;gDrop=0.;
   if(ro.y>uMaxH){if(rd.y>=0.)return vec2(-1);t=max(t,(ro.y-uMaxH)/(-rd.y));}
   float id=-1.,lastD=1e9;
   // the terrain distance is only a bound-ish estimate, so on cliffs the prepass can land just inside rock:
@@ -577,11 +578,13 @@ vec2 march(vec3 ro,vec3 rd,float tmax,int steps,bool hq,float t0){
     if(r.x<eps){if(first&&backs<3){backs++;t*=0.75;continue;}
       // overshot into the rock (steep cliffs): interpolate back to the surface between the last two samples
       // (linear/secant refinement, as in Inigo Quilez's terrain-marching article). Stops dark, self-shadowed patches.
-      if(r.x<0.&&lastD<1e8)t=t-lastD+lastD*lastD/(lastD-r.x);
+      // v17: and look again there, up to twice: one guess missed curved cliffs by metres, which speckled their snow
+      if(r.x<0.&&lastD<1e8){tb=t;db=r.x;t=ta+(tb-ta)*lastD/(lastD-db);if(++nb<3)continue;}
       return vec2(t,r.y);}
-    first=false;
-    t+=r.x;lastD=r.x;id=r.y;}
-  if(lastD<t*0.02&&t<tmax)return vec2(t,id);
+    first=false;ta=t;lastD=r.x;id=r.y;
+    if(nb>0){t+=(tb-t)*r.x/(r.x-db);if(++nb>3)return vec2(t,r.y);}else t+=r.x;}
+  /* v17: out of steps (far, grazing rays): the ground below the last sample, not a point in the air (it was shaded as a summit: a pale line under the horizon) */
+  if(lastD<t*0.02&&t<tmax){if(id<0.5&&!gNoT)gDrop=lastD/uTStep;return vec2(ta,id);}
   return vec2(-1);
 }
 #endif
@@ -720,12 +723,13 @@ float cloudRaw(vec2 xz,int o){vec2 q=xz*0.0011/uCloudSize+vec2(5.3,1.7);return f
 float cloudCov(float raw){float thr=mix(0.95,0.15,uCloudCover);return smoothstep(thr,thr+mix(0.02,0.45,uCloudSoft),raw);}
 #ifndef NOSHADE
 // volumetric cloud density: the same 2D coverage field, given a flat base and a domed top, plus 3D detail
+float gCw=0.;   /* v17: extra softness of the density edge, as much as the field changes over one march step (moving frames: few steps, no slices) */
 float cloudDens(vec3 p,int o){
   float hf=(p.y-uCloudHeight)/uCloudThick;if(hf<0.||hf>1.)return 0.;
   float thr=mix(0.95,0.15,uCloudCover);float r=cloudRaw(p.xz,o);
   if(o>3)r+=0.08*noise3(p*(0.0055/uCloudSize));
   float s=r-thr-hf*hf*0.32-(1.-smoothstep(0.,0.12,hf))*0.1;
-  return clamp(s/mix(0.03,0.35,uCloudSoft),0.,1.);
+  return clamp(s/(mix(0.03,0.35,uCloudSoft)+gCw),0.,1.);
 }
 #endif
 float cloudSl(){return 0.016*(0.6+0.8*uCloudDark);}   // extinction per metre at full density
@@ -774,7 +778,7 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
     float ta=(uCloudHeight-ro.y)/rd.y,tb=(uCloudHeight+uCloudThick-ro.y)/rd.y;
     float t0=max(min(ta,tb),0.),t1=min(min(max(ta,tb),tEnd),t0+9000.);
     if(t1<=t0)return vec4(0);
-    bool hq=HQ;int N=hq?30:10;float dt=(t1-t0)/float(N);float t=t0+dt*(hq?rnd():0.5);
+    bool hq=HQ;int N=hq?30:10;float dt=(t1-t0)/float(N);float t=t0+dt*(hq?rnd():0.5);gCw=hq?0.:min(dt*(0.0006*length(rd.xz)/uCloudSize+0.3*abs(rd.y)/uCloudThick),0.3);
     float mu=dot(rd,uSunDir);float ph=mix(hg(mu,0.6),hg(mu,-0.25),0.4);
     float sl=cloudSl();vec3 L=vec3(0);float T=1.;
     for(int i=ZERO;i<N;i++){
@@ -1139,7 +1143,11 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
             /* the centre must be the very spot; the smear may cross a skyline (that is what it is for) but not pick up things in front */
             float g=j!=1&&wat&&kd!=1?0.25*step(min(de*0.6,600.),h.a):(one?1.:j==1?0.5:0.25)*(kd==3?step(3e4,h.a):1.-smoothstep(tol,tol*1.6,abs(h.a-de)));if(j==1)gc=g;
             hc+=g*min(h.rgb,vec3(6.));ws+=g;}
-          if(ws>0.){hc=max(hc/ws-a1.xyz,0.)/a1.w;hw=ed*smoothstep(0.15,0.45,gc);}}}}
+          if(ws>0.){hc/=ws;
+            /* the sky carries no haze of the way to it (see fogParams), only the height fog from the eye up: swap that for the fog from here up.
+               Taking haze off it as well drew a dark line where water meets the horizon */
+            if(kd==3){vec4 e0=airLite(uCamPos,rd,1e9),e1=airLite(ro,rd,1e9);hc=max(hc-e0.xyz,0.)/max(e0.w,0.3)*e1.w+e1.xyz;}
+            else hc=max(hc-a1.xyz,0.)/a1.w;hw=ed*smoothstep(0.15,0.45,gc);}}}}
     vec3 fc=vec3(0);
     if(hw<0.99){
       vec3 alb,n=vec3(0,1,0);float vis=1.;
@@ -1150,6 +1158,7 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
           float thr=mix(0.95,0.15,uCloudCover),wd=mix(0.02,0.45,uCloudSoft)+w;float cc;if(sat){wd+=lost*0.8;thr-=lost*0.4;}cc=smoothstep(thr-w*0.5,thr-w*0.5+wd,f.x*0.75+0.5);
           vec3 am=ambient();float lt=1.-clamp(0.45-0.25*cc,0.,1.)*0.85;
           vec3 cl=mix(am*0.7*(1.-uCloudDark*0.75)+uSunCol*0.05,uSunCol*1.1+am*0.55,lt)*mix(1.,0.45,uCloudDark*smoothstep(0.4,1.,cc));
+          if(uCloudVol==1)cl=uSunCol*exp(-cc*uCloudThick*0.22*cloudSl())*0.7*mix(hg(dot(sd,uSunDir),0.6),hg(dot(sd,uSunDir),-0.25),0.4)+am*0.6*(1.-0.6*uCloudDark);   /* thick clouds are dark from below (as in clouds()): a storm's mirror image was white */
           float tcl=uCloudHeight/sd.y;cl=mix(cl,uHorizon,1.-exp(-tcl*uHaze*0.00007));
           fc=mix(fc,cl,cc*exp(-tcl*0.000035)*smoothstep(0.,0.06,sd.y));}
         if(kd==2){float F=(0.02+0.98*pow(1.-clamp(sd.y+0.04,0.,1.),5.))*smoothstep(0.,4.,tp);fc=mix(uWaterCol*(ambient()*0.55+uSunCol*clamp(uSunDir.y,0.,1.)*0.35),fc,F);}
@@ -1179,7 +1188,9 @@ vec3 surfBasic(vec3 p,vec3 n,vec3 rd,int id,float tcam,bool hq,int shSteps,out M
   if(BAKE_ON)gPK=bakePick(p.xz,gPL,gPM);
   m=getMat(id,p,n);
   float ao=calcAO(p,n,id);
-  vec3 col=m.alb*indirect(p,n,id,ao,hq)*(1.-m.metal);
+  /* v17: under a cloud the light from around is weaker too, so its shade reads as one pool, on slopes that face away from the sun as well */
+  float cl=uFx.y==1?cloudSun(p,uSunDir):1.;
+  vec3 col=m.alb*indirect(p,n,id,ao,hq)*(1.-m.metal)*(0.8+0.2*cl);
   /* v17: spheres, boxes, cylinders and pyramids are convex: their lit side needs no shadow ray against themselves
      (unless something is carved or blended) */
   gSelf=-1;
@@ -1205,7 +1216,7 @@ vec3 surfBasic(vec3 p,vec3 n,vec3 rd,int id,float tcam,bool hq,int shSteps,out M
       if(uObjCount==0||sh<0.002||uFx.x==0)st=0;}
     else if(!BAKE_ON&&li>=0&&!hq)gNoT=true;   /* no height cache yet: live frames leave the ground out of lamp shadows */
     if(st>0)sh*=softShadow(p+n*(0.0015*tcam+0.25),L,1./w,st,tmax);gNoT=false;gMask=-1;
-    if(li<0&&uFx.y==1)sh*=cloudSun(p,L);
+    if(li<0)sh*=cl;
     col+=m.alb*rad*dif*sh*(1.-m.metal);
     {vec3 Ls=li<0?uSunDir:uLightA[max(li,0)].xyz-p;float dl=length(Ls);col+=specLight(m,n,rd,Ls/dl,rad,li<0?uDiscSize:uLightB[max(li,0)].w/dl,sh);}   /* v17: the whole disc, not the jittered point: no noise, and live = still */
   }
@@ -1285,7 +1296,7 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
             if(m>0.&&int(uObjD[i].x+0.5)!=1)gl*=smoothstep(0.92,1.08,length(o+d*m));}col+=uSunCol*min(gl,12.);}}
       if(MAXB>1&&hq&&b<MAXB-1){nthr=vec3(F);cont=true;}else{rthr=vec3(F)*(prim?1.:smoothstep(0.,4.,tw));rrough=-2.*sg;}
     }else if(hit){
-      tEnd=th;int id=int(h.y);vec3 p=ro+rd*th;
+      tEnd=th;int id=int(h.y);vec3 p=ro+rd*th;p.y-=gDrop;
       vec3 n=calcNormal(p,th,id,prim?(hq?fineOct(th):uTOct):max(uTOct-2,3),hqp);
       Mat m;col=surfBasic(p,n,rd,id,th,hqp,prim?(hq?44:20):(hq?20:0),m);
       bool shiny=id>0&&m.rough<0.3;float nv=clamp(dot(n,-rd),0.,1.);vec3 E=vec3(0);
@@ -1540,7 +1551,8 @@ vec3 smartDeNoise(vec2 uv,vec2 lim){
 }
 // v10: low-resolution frames (moving, sharpening) are upscaled with a Catmull-Rom bicubic in 5 bilinear taps
 // (the well-known trick from Matt Pettineo's "Catmull-Rom texture filtering"), so moving frames look sharp, not blurry
-vec3 tap(vec2 p,vec2 lim){return texture(uTex,clamp(p,uTexel*0.5,lim)).rgb;}
+/* v17: filtered on c/(1+c), so the negative lobes around a sun glint (values up to 40) don't punch black dots beside it */
+vec3 tap(vec2 p,vec2 lim){return tmq(texture(uTex,clamp(p,uTexel*0.5,lim)).rgb);}
 vec3 catrom(vec2 uv,vec2 lim){
   vec2 size=vec2(textureSize(uTex,0));vec2 sp=uv*size;vec2 tp=floor(sp-0.5)+0.5;vec2 f=sp-tp;
   vec2 w0=f*(-0.5+f*(1.-0.5*f)),w1=1.+f*f*(-2.5+1.5*f),w2=f*(0.5+f*(2.-1.5*f)),w3=f*f*(-0.5+0.5*f);
@@ -1548,7 +1560,7 @@ vec3 catrom(vec2 uv,vec2 lim){
   vec3 r=tap(vec2(t12.x,t0.y),lim)*(w12.x*w0.y)+tap(vec2(t0.x,t12.y),lim)*(w0.x*w12.y)+tap(t12,lim)*(w12.x*w12.y)
         +tap(vec2(t3.x,t12.y),lim)*(w3.x*w12.y)+tap(vec2(t12.x,t3.y),lim)*(w12.x*w3.y);
   float ws=w12.x*w0.y+w0.x*w12.y+w12.x*w12.y+w3.x*w12.y+w12.x*w3.y;
-  return max(r/ws,0.);}
+  r=clamp(r/ws,0.,0.976);return r/(1.-r);}
 void main(){vec2 lim=uScale-uTexel*0.5;vec2 uv=min(vUv*uScale,lim);if(uRaw==1){o=texture(uTex,uv);return;}
 vec3 c=uScale.x<0.98?catrom(uv,lim):texture(uTex,uv).rgb;if(uDenoise>0.001)c=mix(c,smartDeNoise(uv,lim),uDenoise);
 c*=uExposure;c=aces(c);c=pow(c,vec3(1./2.2));
@@ -1586,7 +1598,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);
 const FS_REPRO=`#version 300 es
 precision highp float;precision highp int;
 uniform sampler2D uCur,uHist;uniform ivec2 uASize;uniform int uHistOK;uniform vec2 uPhase,uRes,uHistRes;
-uniform vec3 uCamPos,uPrevPos;uniform mat3 uCamMat,uPrevMat;uniform float uTf,uPrevTf,uWl;out vec4 o;
+uniform vec3 uCamPos,uPrevPos;uniform mat3 uCamMat,uPrevMat;uniform float uTf,uPrevTf,uWl,uCalm;out vec4 o;
 vec4 A(ivec2 q){return texelFetch(uCur,clamp(q,ivec2(0),uASize-1),0);}
 void main(){
   ivec2 P=ivec2(gl_FragCoord.xy);ivec2 ph=ivec2(uPhase);ivec2 Q=P-ph;
@@ -1594,17 +1606,25 @@ void main(){
   vec2 a=vec2(Q)*0.5;ivec2 a0=ivec2(floor(a));vec2 f=a-vec2(a0);
   vec4 s00=A(a0),s10=A(a0+ivec2(1,0)),s01=A(a0+ivec2(0,1)),s11=A(a0+ivec2(1,1));
   vec4 sp=mix(mix(s00,s10,f.x),mix(s01,s11,f.x),f.y);
+  /* v17: on a row or column of fresh samples only the two neighbours count: a cloud streak one row thin used to come out dotted */
+  if(f.y==0.){s01=s00;s11=s10;}if(f.x==0.){s10=s00;s11=s01;}
   vec3 mn=min(min(s00.rgb,s10.rgb),min(s01.rgb,s11.rgb)),mx=max(max(s00.rgb,s10.rgb),max(s01.rgb,s11.rgb));
-  float d=min(min(s00.a,s10.a),min(s01.a,s11.a));
+  float d=min(min(s00.a,s10.a),min(s01.a,s11.a)),d2=max(max(s00.a,s10.a),max(s01.a,s11.a));
   if(uHistOK==1){
     vec2 uv=(2.*(vec2(P)+0.5)-uRes)/uRes.y;vec3 rd=normalize(uCamMat*vec3(uv*uTf,1.));
-    vec3 X=uCamPos+rd*d;vec3 v=X-uPrevPos;vec3 l=v*uPrevMat;   // (dot r, dot u, dot f) with the previous camera
+    /* v17: at a silhouette the pixel may belong to either side: try the near depth, then the far one (it used to be always near: jagged, dotted outlines) */
+    for(int i=0;i<2;i++){float dd=i==0?d:d2;if(i==1&&d2<d*1.05+0.4)break;
+    vec3 X=uCamPos+rd*dd;vec3 v=X-uPrevPos;vec3 l=v*uPrevMat;   // (dot r, dot u, dot f) with the previous camera
     if(l.z>0.05){vec2 hp=(l.xy/(l.z*uPrevTf)*uHistRes.y+uHistRes)*0.5;
       if(all(greaterThan(hp,vec2(0.5)))&&all(lessThan(hp,uHistRes-0.5))){
-        vec4 h=texture(uHist,hp/vec2(textureSize(uHist,0)));float de=length(v);
-        if(abs(h.a-de)<0.05*de+0.4){vec3 e=(mx-mn)*0.12+0.002*(mx+mn);vec3 c=clamp(h.rgb,mn-e,mx+e);
+        vec4 h=texture(uHist,hp/vec2(textureSize(uHist,0)));float de=length(v),tol=0.05*de+0.4;
+        if(abs(h.a-de)>=tol)h=texelFetch(uHist,ivec2(hp),0);   /* the filter mixed two depths: the nearest texel is one or the other */
+        if(abs(h.a-de)<tol){vec3 e=(mx-mn)*0.12+0.002*(mx+mn);vec3 c=clamp(h.rgb,mn-e,mx+e);
+          /* v17: every pixel is drawn afresh within four frames, so while only the camera moves (uCalm = 1) the history is
+             mostly believed: clamping it fully wiped out detail finer than the sample grid three frames out of four */
+          c=mix(c,h.rgb,uCalm);
           /* v17: reflections don't move with the water they lie on, so on water the history counts for less */
-          if(abs(X.y-uWl)<0.004*d+0.02)c=mix(c,sp.rgb,0.5);o=vec4(c,d);return;}}}}
+          if(abs(X.y-uWl)<0.004*dd+0.02)c=mix(clamp(h.rgb,mn-e,mx+e),sp.rgb,0.5);o=vec4(c,dd);return;}}}}}
   o=vec4(sp.rgb,d);
 }`;
 // finished tiles of a high-resolution render (see startRender)
@@ -2318,7 +2338,7 @@ function displayPass(T,fb,w,h,sx,sy,raw){
 }
 let dispScale=[1,1],refineScale=1,strip=0,stripN=1,estFullMs=40;
 /* v13 live reprojection (see FS_REPRO) */
-const PHASES=[[0,0],[1,1],[1,0],[0,1]];let liveA=null,livePh=0,liveHist=null;
+const PHASES=[[0,0],[1,1],[1,0],[0,1]];let liveA=null,livePh=0,liveHist=null,liveCalm='';
 function reproPass(T,H0,rw,rh,aw,ah,ph){
   const P=P_REPRO,c=S.cam,C=camBasis(c),hc=liveHist&&liveHist.cam,ok=!!hc&&H0.w===T.w;
   gl.bindFramebuffer(gl.FRAMEBUFFER,T.f);gl.viewport(0,0,rw,rh);gl.useProgram(P.prog);
@@ -2326,6 +2346,7 @@ function reproPass(T,H0,rw,rh,aw,ah,ph){
   gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,liveA.t);gl.uniform1i(U(P,'uCur'),0);
   gl.uniform2i(U(P,'uASize'),aw,ah);gl.uniform1i(U(P,'uHistOK'),ok?1:0);gl.uniform2f(U(P,'uPhase'),ph[0],ph[1]);gl.uniform2f(U(P,'uRes'),rw,rh);
   gl.uniform3fv(U(P,'uCamPos'),c.pos);gl.uniformMatrix3fv(U(P,'uCamMat'),false,[...C.r,...C.u,...C.f]);gl.uniform1f(U(P,'uTf'),Math.tan(c.fov*D2R/2));gl.uniform1f(U(P,'uWl'),S.water.on?S.water.level:-1e9);
+  {const k=[JSON.stringify([S.sun,S.sky,S.terrain,S.water,S.objects,S.sel,S.brush,S.render]),hmGen,bakeGen,shadTick,cm.key,gi.w,gi.tasks.length,...(S.brush.mode!=='off'?brushPos:[])].join('|');gl.uniform1f(U(P,'uCalm'),k===liveCalm?.8:0);liveCalm=k}
   if(ok){const PC2=camBasis(hc);gl.uniform2f(U(P,'uHistRes'),liveHist.w,liveHist.h);gl.uniform3fv(U(P,'uPrevPos'),hc.pos);gl.uniformMatrix3fv(U(P,'uPrevMat'),false,[...PC2.r,...PC2.u,...PC2.f]);gl.uniform1f(U(P,'uPrevTf'),Math.tan(hc.fov*D2R/2))}
   gl.drawArrays(gl.TRIANGLES,0,3);
 }
@@ -3362,7 +3383,7 @@ async function copyScene(){const data=JSON.stringify({mesa:1,scene:{...S,uidN},h
   try{await navigator.clipboard.writeText(data);toast('Scene copied — paste it into a .json file to keep it')}catch(e){const ta=el('textarea',{readonly:''});ta.value=data;openModal(el('p',{text:'Copy this scene text:'}),ta,el('div',{class:'btnrow'},el('button',{class:'btn',text:'Close',onclick:closeModal})));ta.select()}}
 const fileIn=el('input',{type:'file',accept:'.json,application/json,text/plain',style:'display:none'});document.body.append(fileIn);
 fileIn.addEventListener('change',async()=>{const f=fileIn.files[0];if(!f)return;try{const o=JSON.parse(await f.text());if(!o.scene)throw 0;pendingHmap=hmap.slice();
-  const d=defaultState();S={...d,...o.scene,sky:{...d.sky,...o.scene.sky},terrain:{...d.terrain,...o.scene.terrain},render:{...d.render,...o.scene.render},brush:{...d.brush},dots:{...d.dots,...o.scene.dots}};uidN=o.scene.uidN||200;hmap=o.hmap?b64ToF32(o.hmap):new Float32Array(HM*HM);uploadHmap();repack();markDirty();commit();buildDots();if(lab)openLab(lab);toast('Scene opened')}catch(e){toast("That file isn't a Mesa scene")}fileIn.value=''});
+  const d=defaultState();S={...d,...o.scene,sun:{...d.sun,...o.scene.sun},water:{...d.water,...o.scene.water},cam:{...d.cam,...o.scene.cam},erode:{...d.erode,...o.scene.erode},sky:{...d.sky,...o.scene.sky},terrain:{...d.terrain,...o.scene.terrain},render:{...d.render,...o.scene.render},brush:{...d.brush},dots:{...d.dots,...o.scene.dots}};uidN=o.scene.uidN||200;hmap=o.hmap?b64ToF32(o.hmap):new Float32Array(HM*HM);uploadHmap();repack();markDirty();commit();buildDots();if(lab)openLab(lab);toast('Scene opened')}catch(e){toast("That file isn't a Mesa scene")}fileIn.value=''});
 function newScene(){pendingHmap=hmap.slice();const dots=S.dots,render=S.render;S=defaultState();S.dots=dots;S.render=render;hmap=new Float32Array(HM*HM);uploadHmap();seedScene();repack();markDirty();commit();if(lab)openLab(lab);toast('Fresh world')}
 
 /* ---------------- create palette ---------------- */
