@@ -864,7 +864,7 @@ vec3 cloudPhase(float mu){return vec3(mix(hg(mu,-0.2),min(hg(mu,0.85),20.),0.45)
 /* metres of full-density cloud toward the sun. Moving and still frames cover the same distance, with 3 or 4 taps
    (the few start a little deeper: matched to the many) */
 float cloudSunDepth(vec3 p,float lod){
-  const int N=HQ?4:3;const float G=HQ?2.8:3.;float len=uCloudThick*(HQ?0.0253:0.065),a=0.,ld=HQ?0.:3.5,w=cloudW();
+  const int N=HQ?4:3;const float G=HQ?2.8:3.;float len=uCloudThick*(HQ?0.0253:0.065),a=0.,ld=HQ?0.:0.12/cloudSl(),w=cloudW();
   for(int i=ZERO;i<N;i++){float t=a+len*0.5;vec3 q=p+uSunDir*t;float hf=(q.y-uCloudHeight)/uCloudThick;if(hf>=1.)break;
     float s=cloudBody(q.xz,max(hf,0.)),r=max(t,6.*exp2(lod))*0.0006;
     if(i<N-1&&s>-CLOUD_A&&s<w+CLOUD_A)s=cloudField(q,s,max(hf,0.02),lod+float(i)*(HQ?0.7:1.),false);
@@ -899,7 +899,7 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
     float dm=hq?uCloudThick*0.025*(0.7+min(t0*0.00025,3.)):0.,k1=sqrt(max(px,tan(uFov*0.5)*0.004))*12.,gr=hq?0.006:0.,j=hq?ldSample(4).y:0.5;
     vec3 L=vec3(0),li=vec3(0);float T=1.,Tt=0.,s0=-1.,b0=0.,n0=0.,tp=t0,t=t0+(hq?dm*j:0.);float tn=0.;
     for(int i=ZERO;i<N;i++){
-      vec3 p=ro+rd*t;float hf=clamp((p.y-uCloudHeight)/uCloudThick,0.,1.),b=cloudBody(p.xz,hf)-max((t-t0)*0.00025-1.6,0.),s=b+A,dt=t-tp;if(!hq)dm=min(max(k1*sqrt(t+300.),12.)*(1.+5.*float(i*i)/float(N*N)),uCloudThick*0.08);
+      vec3 p=ro+rd*t;float hf=clamp((p.y-uCloudHeight)/uCloudThick,0.,1.),b=cloudBody(p.xz,hf)-max((t-t0)*0.00025-1.6,0.),s=b+A,dt=max(t-tp,1e-3);if(!hq)dm=min(max(k1*sqrt(t+300.),12.)*(1.+5.*float(i*i)/float(N*N)),uCloudThick*0.08);
       /* (b: clouds thin out over the last 2.6 km of the march, so its end does not cut one) */
       float lod=log2(max(max(t*px,hq?0.:dm*0.12)/(11.*uCloudSize),1e-3)),fp=t*px/uCloudSize;gNear=1.-smoothstep(1.,3.2,fp);gNearL=max(log2(max(fp,1e-3)),0.);
       float ww=w*(1.-0.5*gNear)+(hq?0.:0.2*g*dm*min(t*0.001,1.));   /* (seen from close by, the edge is sharper too) */
@@ -911,7 +911,7 @@ vec4 clouds(vec3 ro,vec3 rd,float tEnd){
         /* where in this stretch the cloud is: light and distance are taken in the middle of it */
         float e0=s0<0.?s0/(s0-s):0.,e1=s<0.?s0/(s0-s):1.,le=max(e1-e0,0.02);
         if(d>0.001){float a=exp(-d*sl*dt),v=T*(1.-a),tl=tp+dt*e0+min(0.5*le*dt,0.7*le/(d*sl));
-          if(v>(hq?0.06:0.03)||T>0.99){float m=clamp((tl-tp)/dt,0.,1.),bi=gBil,fn=gFin;li=cloudLight(ro+rd*tl,s0<-0.5?b:mix(b0,b,m),s0<0.?bi:mix(n0,bi,m),ph,sl,max(lod,0.)*1.4+0.5)*clamp(1.+0.75*fn,0.6,1.4);gBil=bi;}   /* (what adds next to nothing reuses the last light) */
+          if(v>(hq?0.06:0.04)||T>0.99){float m=clamp((tl-tp)/dt,0.,1.),bi=gBil,fn=gFin;li=cloudLight(ro+rd*tl,s0<-0.5?b:mix(b0,b,m),s0<0.?bi:mix(n0,bi,m),ph,sl,max(lod,0.)*1.4+0.5)*clamp(1.+0.75*fn,0.6,1.4);gBil=bi;}   /* (what adds next to nothing reuses the last light) */
           L+=v*li;Tt+=v*tl;T*=a;if(T<TC)break;}}
       if(t>=t1)break;
       s0=s;b0=b;n0=gBil;tp=t;if(tn>t){t=tn;continue;}tn=0.;
@@ -1474,7 +1474,10 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
     if(!prim)col=min(col,vec3(gSoft>0.03?4.:10.));
     vec4 fg=fogParams(ro,rd,tEnd,hqp);
     vec4 cl=clouds(ro,rd,tEnd);
-    acc+=thr*(((col*fg.w+fg.xyz)*(1.-cl.a)+cl.rgb*cl.a)*exp(gRay*(1.-0.5*cl.a)));
+    /* v18: ground fog lies in front of the clouds too. For sky rays its share is known (fogParams without the haze, which clouds() has already
+       applied); where land lies behind a cloud, or the view goes down past the clouds, the fog is mostly behind them: there the cloud goes on top as before */
+    if(tEnd>1e8&&rd.y>0.)col=mix(col,cl.rgb,cl.a)*fg.w+fg.xyz;else col=(col*fg.w+fg.xyz)*(1.-cl.a)+cl.rgb*cl.a;
+    acc+=thr*(col*exp(gRay*(1.-0.5*cl.a)));
     if(!cont)break;
     thr*=nthr*fg.w*(1.-cl.a);ro=nro;rd=nrd;
   }
@@ -2317,7 +2320,7 @@ function updateCloudMap(){
     if(J.n>=CM_PARTS){cm.raw=J;cm.job=null;cm.cur=1-cm.cur;fresh=true;if(K.cloudVol)markDirty()}}
   if(!shade)return;
   const d=derived();
-  const key=[K.cloudCover,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudSize,K.cloudHeight,d.size,Math.max(d.dir[1],.08).toFixed(5),K.cloudVol?K.cloudThick+'|'+d.dir[0].toFixed(5)+'|'+d.dir[2].toFixed(5):''].join('|');
+  const key=[K.cloudCover,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudSize,K.cloudHeight,d.size,Math.max(d.dir[1],.08).toFixed(5),K.cloudVol?cn.done+'|'+K.cloudThick+'|'+d.dir[0].toFixed(5)+'|'+d.dir[2].toFixed(5):''].join('|');
   let redo=fresh||!cm.ok||key!==cm.key;
   if(redo){cm.key=key;const w=cm.L=win(cm.raw);
     gl.bindFramebuffer(gl.FRAMEBUFFER,cmFb);gl.viewport(0,0,CN,CN);gl.useProgram(P_CMAP[1].prog);setUniforms(P_CMAP[1],{res:[CN,CN],noBake:true,cmRaw:cmRaw[cm.cur],frame:frameNo++});
@@ -2371,7 +2374,7 @@ function giFade(k,a){gl.bindFramebuffer(gl.FRAMEBUFFER,giFb);for(let i=0;i<3;i++
   const moved=giCurL[k*4]!==giNewL[k*4]||giCurL[k*4+1]!==giNewL[k*4+1]||!gi.ok;
   if(a<1&&!moved){gl.enable(gl.BLEND);gl.blendColor(0,0,0,a);gl.blendFunc(gl.CONSTANT_ALPHA,gl.ONE_MINUS_CONSTANT_ALPHA)}
   gl.drawArrays(gl.TRIANGLES,0,3);gl.disable(gl.BLEND);gl.activeTexture(gl.TEXTURE0);giCurL.set(giNewL.subarray(k*4,k*4+4),k*4)}
-function giKey(){const T=S.terrain,K=S.sky;return [bakeKey,bakeGen,gi.hm,derived().dir.map(v=>v.toFixed(3)),T.low,T.rock,T.rock2,T.snow,T.snowLine,T.grass,JSON.stringify(S.water),S.render.cloudShadows!==false?[K.cloudCover,K.cloudSize,K.cloudHeight,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudThick,cm.ok]:0].join('|')}
+function giKey(){const T=S.terrain,K=S.sky;return [bakeKey,bakeGen,gi.hm,derived().dir.map(v=>v.toFixed(3)),T.low,T.rock,T.rock2,T.snow,T.snowLine,T.grass,JSON.stringify(S.water),S.render.cloudShadows!==false?[K.cloudCover,K.cloudSize,K.cloudHeight,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudThick,cm.ok,K.cloudVol&&cn.done]:0].join('|')}
 const giOff=()=>off(P_BAKE)||off(P_GIR)||off(P_GIG)||off(P_GIF)||S.render.bounce===false||S.render.bake===false;
 const giReady=()=>giOff()||(gi.ok&&gi.w>=1&&!gi.tasks.length&&gi.any<0&&gi.key===giKey());
 function updateGi(now,moving){
@@ -2590,9 +2593,9 @@ function gpuPoll(){if(!extT)return;const disj=gl.getParameter(extT.GPU_DISJOINT_
 let spf=1,spfCeil=16,liveCeil=1,liveR=false;   // refining samples per frame (when one strip is the whole picture); fallback ceilings
 function refStrips(){const c=gpuT.ok&&gpuT.ref?gpuT.ref*refineScale*refineScale:estFullMs*refineScale*refineScale;return clamp(Math.ceil(c/STRIP_BUDGET),1,32)}
 // a map that is about to appear would start the picture over: let it in first
-const arriving=()=>P_CMAP.some(P=>ok(P)&&!P.used)&&!P_CMAP.some(off)||!giOff()&&(ok(P_GIR)&&!P_GIR.used&&ok(P_GIG)&&ok(P_GIF)||gi.tasks.length>0&&!gi.ok);
+const arriving=()=>S.sky.cloudVol&&S.sky.cloudCover>.01&&!cloudReady()&&boot.pic||P_CMAP.some(P=>ok(P)&&!P.used)&&!P_CMAP.some(off)||!giOff()&&(ok(P_GIR)&&!P_GIR.used&&ok(P_GIG)&&ok(P_GIF)||gi.tasks.length>0&&!gi.ok);
 function refineOK(){const P=sceneProg(1,bakeOn());if(P.st===0)build(P);return can(P)}
-const thumbReady=()=>{if(P_SCENE.st===0)build(P_SCENE);return can(P_SCENE)};
+const thumbReady=()=>{if(P_SCENE.st===0)build(P_SCENE);return cloudReady()&&can(P_SCENE)};
 // once the picture is finished and nothing is being touched: build what may be needed later, one program at a time, and give
 // each a one-pixel first draw, so opening the Terrain lab or dragging one of its sliders doesn't stall on it
 let warmT=null;
@@ -3502,7 +3505,7 @@ function finishTile(x0,y0){const P=P_POST,J=rj;
 function updateRender(now,dt){
   const J=rj;if(J.state==='encode')return;
   if(J.state==='wait'){   // let the terrain cache and the shadow map settle first, so tiles match the viewport
-    const ready=(!bakeWanted()||bakeOK)&&shadowReady()&&(!cm.job||P_CMAP.some(off))&&giReady()&&boot.main();
+    const ready=(!bakeWanted()||bakeOK)&&shadowReady()&&(!cm.job||P_CMAP.some(off))&&giReady()&&(cloudReady()||!S.sky.cloudVol)&&boot.main();
     if(!ready&&now-J.tw<8000)return;J.state='run';J.t0=now}
   // pacing: a fence after each batch of samples. No new work goes out until the GPU has finished the last batch,
   // so it never runs ahead of the page (that is what made long stalls), and the batch size follows how long the

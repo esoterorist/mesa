@@ -12,6 +12,7 @@ export const CLOUDS={
  overcast:"S.sky.cloudVol=true;S.sky.cloudCover=.9;S.sky.cloudSoft=.6;S.sky.cloudThick=500;S.sun.el=40;cam(0,60,260,0,.2,60)",
  wisps:"S.sky.cloudVol=true;S.sky.cloudCover=.15;S.sky.cloudSoft=.8;S.sky.cloudThick=350;S.sun.el=40;cam(0,60,260,0,.3,60)",
  above:"S.sky.cloudVol=true;S.sky.cloudCover=.55;S.sky.cloudThick=600;S.sun.el=30;S.sun.az=100;cam(0,-2300,2000,0,-.25,60)",
+ tops:"S.sky.cloudVol=true;S.sky.cloudCover=.6;S.sky.cloudThick=700;S.sun.el=15;S.sun.az=80;cam(0,-1750,260,0,-.12,60)",
  inside:"S.sky.cloudVol=true;S.sky.cloudCover=.5;S.sky.cloudThick=700;S.sun.el=40;S.sun.az=100;cam(0,-1250,600,0,.02,60)",
  horizon:"S.sky.cloudVol=true;S.sky.cloudCover=.45;S.sky.cloudThick=600;S.sky.fogDensity=.1;S.sun.el=30;S.sun.az=60;cam(0,160,900,2.4,.05,38)",
  night:"S.sky.cloudVol=true;S.sky.cloudCover=.45;S.sky.cloudThick=600;S.sky.zenith='#03060f';S.sky.horizon='#13203a';S.sky.stars=1;S.sun.el=-20;S.sun.az=30;cam(0,60,260,0,.3,60)",
