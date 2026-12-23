@@ -109,8 +109,8 @@ export async function examine(file,o={}){
   if(D.want('scene')){D.log('scene: '+names.length+' fixed scenes, still and moving');for(const n of names){await p.scene(SC[n]);await note('scene',n,await symptoms(p,{w:W,h:H}))}}
   if(D.want('steady')){D.log('steady: same picture twice, moving pictures without noise, noise left in stills');for(const n of names.filter(n=>['cumulus','golden','inside','default'].includes(n))){await p.scene(SC[n]);
     const l1=await p.shot({w:W,h:H,live:true,seed:1000}),l2=await p.shot({w:W,h:H,live:true,seed:7777}),d=rms(L8(l1),L8(l2));if(d>.05)D.add('BUG','steady',n+': noise while moving',`two moving frames of the same view differ (rms ${d.toFixed(2)}/255): it will crawl`,{pics:[await l1.png(),await l2.png()]});
-    const s1=await p.shot({w:W,h:H,spp:16,seed:1000}),s2=await p.shot({w:W,h:H,spp:16,seed:1000}),s3=await p.shot({w:W,h:H,spp:16,seed:50000});if(rms(L8(s1),L8(s2))>0)D.add('BUG','steady',n+': not repeatable','the same still picture came out different the second time');
-    const q=rms(L8(s1),L8(s3))/Math.SQRT2;D.notes.push(`${n}: grain after 16 samples ${q.toFixed(2)}/255`);if(q>2.5)D.add('LOOK','steady',n+': grain',`after 16 samples the still picture has rms ${q.toFixed(1)}/255 of noise left`,{pics:[await s1.png()]})}}
+    const s1=await p.shot({w:W,h:H,spp:16,seed:1000}),s2=await p.shot({w:W,h:H,spp:16,seed:1000}),s3=await p.shot({w:W,h:H,spp:96,seed:50000});/* against the finished picture: a second run of 16 can repeat the same fixed pattern and hide its grain */if(rms(L8(s1),L8(s2))>0)D.add('BUG','steady',n+': not repeatable','the same still picture came out different the second time');
+    const q=rms(L8(s1),L8(s3));D.notes.push(`${n}: grain after 16 samples ${q.toFixed(2)}/255`);if(q>2.5)D.add('LOOK','steady',n+': grain',`after 16 samples the still picture has rms ${q.toFixed(1)}/255 of noise left`,{pics:[await s1.png()]})}}
   if(D.want('tiles')){D.log('tiles: a big render cut in pieces must match the whole');for(const n of names.filter(n=>['cumulus','inside','default'].includes(n))){await p.scene(SC[n]);
     for(const live of [true,false]){const A=await p.shot({w:W,h:H,spp:2,live}),B=await p.shot({w:W/2,h:H/2,spp:2,live,tile:[60,40,W,H]});let e=0,at=null;for(let y=0;y<H/2;y++)for(let x=0;x<W/2;x++){const tm=v=>255*Math.pow(v/(1+v),.4545),d=Math.abs(tm(A.hdr[((y+40)*W+x+60)*4+1])-tm(B.hdr[(y*W/2+x)*4+1]));   /* linear picture: the display's vignette belongs to the whole picture */if(d>e){e=d;at=[x+60,y+40]}}
       if(e>(live?2:3))D.add('BUG','tiles',n+(live?' (moving)':' (still)'),`a tile differs from the same part of the whole picture by up to ${e.toFixed(0)}/255: big renders will show seams`,{pics:[await crop(A,...at,64)]})}}}
@@ -171,6 +171,7 @@ const PLANTS=[
   ['code swallowed by a comment','lint',s=>s.replace('float al=1.-T;','float al=1.-T; // opacity float tq=1.;tq*=2.;'),/lint/],
   ['uniform never set','lint',s=>s.replace("gl.uniform1f(U(p,'uCloudSoft'),K.cloudSoft);",''),/uCloudSoft/],
   ['noise in moving frames','steady',s=>s.replace(/hq\?ldSample\(4\)\.y:0\.5/,'rnd()'),/noise while moving/],
+  ['grain in stills','steady',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(HQ&&rnd()<0.5)return vec4(0.);'),/grain/],
   ['NaN in the clouds','scene',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(rd.y>0.2&&rd.y<0.24)return vec4(sqrt(-rd.y));'),/broken pixels/],
   ['moving frames too bright','scene',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(!HQ)return vec4(uSunCol,0.5);'),/moving vs still/],
   ['tile offset forgotten','tiles',s=>s.replace(/(vec4 clouds\(vec3 ro,vec3 rd,float tEnd\)\{)/,'$1if(gl_FragCoord.x<30.)return vec4(0.);'),/tiles/],
