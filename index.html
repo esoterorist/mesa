@@ -1466,8 +1466,8 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
     vec4 fg=fogParams(ro,rd,tEnd,hqp);
     vec4 cl=clouds(ro,rd,tEnd);
     /* v18: ground fog lies in front of the clouds too. For sky rays its share is known (fogParams without the haze, which clouds() has already
-       applied); where land lies behind a cloud the fog mostly belongs to that land, so there the cloud goes on top as before */
-    if(tEnd>1e8)col=mix(col,cl.rgb,cl.a)*fg.w+fg.xyz;else col=(col*fg.w+fg.xyz)*(1.-cl.a)+cl.rgb*cl.a;
+       applied); where land lies behind a cloud, or the view goes down past the clouds, the fog is mostly behind them: there the cloud goes on top as before */
+    if(tEnd>1e8&&rd.y>0.)col=mix(col,cl.rgb,cl.a)*fg.w+fg.xyz;else col=(col*fg.w+fg.xyz)*(1.-cl.a)+cl.rgb*cl.a;
     acc+=thr*(col*exp(gRay*(1.-0.5*cl.a)));
     if(!cont)break;
     thr*=nthr*fg.w*(1.-cl.a);ro=nro;rd=nrd;
