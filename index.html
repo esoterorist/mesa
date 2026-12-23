@@ -229,6 +229,9 @@ body.noui #bar,body.noui #panel,body.noui #dots,body.noui #ring,body.noui #gizmo
       JCGT 2017; path regularisation idea, Kaplanyan & Dachsbacher (2013). The average-reflectance fit is our own.
   - Volumetric clouds: Henyey-Greenstein phase + energy-conserving scattering integration
       (Sébastien Hillaire, "Physically Based Sky, Atmosphere and Cloud Rendering in Frostbite", SIGGRAPH 2016).
+  - Cloud noise volumes (v18): own code. Perlin noise (Perlin 1985, 2002), cellular noise (Worley, SIGGRAPH 1996),
+      Perlin-Worley and Worley fBm layout after Schneider, "The Real-Time Volumetric Cloudscapes of Horizon Zero Dawn"
+      (SIGGRAPH 2015); ridged fBm after Musgrave (Texturing & Modeling); hash pcg3d (Jarzynski & Olano, above).
   - Cloud shadow map (v17): own code; a sun-projected map of the light that gets through the cloud slab (Beer's law),
       in the spirit of the cloud shadow maps in Hillaire 2016 (above); light shafts read a table of its
       averages along lines from the camera (cf. epipolar sampling, Engelhardt & Dachsbacher, I3D 2010).
@@ -311,7 +314,7 @@ const VS=`#version 300 es
 out vec2 vUv;void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));vUv=p;gl_Position=vec4(p*2.-1.,0.,1.);}`;
 
 const FS_SCENE=`
-precision highp float;precision highp int;precision highp sampler2D;precision highp sampler2DArray;
+precision highp float;precision highp int;precision highp sampler2D;precision highp sampler2DArray;precision highp sampler3D;
 uniform vec2 uRes;uniform int uFrame;uniform float uBlend;uniform sampler2D uPrev;
 uniform vec3 uCamPos;uniform mat3 uCamMat;uniform float uFov,uAperture,uFocus;uniform int uQuality;
 uniform vec3 uSunDir,uSunCol,uDiscCol;uniform float uDiscSize,uSunLvl,uNight;
@@ -336,6 +339,9 @@ uniform ivec4 uFx;
 uniform sampler2D uCMap;uniform vec4 uCMapL,uCMapS;
 /* shaft table (unit 7): mean of the cloud map along a line from the camera, by direction (x) and length (y, log); see raySun */
 uniform sampler2D uCRay;
+/* v18 tiling cloud noise (units 8, 9; built by FS_CNOISE, every channel 0..1 with mean 0.5): uCN r = Perlin-Worley billows,
+   g = finer inverted Worley (erosion); uCD r = billow detail, g = warped ridges (wisps). uCNOn = 0 until both are complete */
+uniform highp sampler3D uCN,uCD;uniform float uCNOn;
 /* v17 bounce-light map (unit 6): 4 nested layers of 1.2, 4.8, 19 and 77 km. Slices 0-3: rgb = sunlight returned by the land
    around (per unit of sun colour), a = share of the sky that is visible; 4-7: xy = lean of that sky, zw = lean of that light;
    8-11: rgb = sunlit ground colour, a = height below which the sun is blocked. uGiW = fade-in (0 = no map) */
@@ -1627,6 +1633,48 @@ void main(){
           if(abs(X.y-uWl)<0.004*dd+0.02)c=mix(clamp(h.rgb,mn-e,mx+e),sp.rgb,0.5);o=vec4(c,dd);return;}}}}}
   o=vec4(sp.rgb,d);
 }`;
+// v18 tiling noise volumes for the clouds, drawn one Z slice at a time (see updateCloudNoise). Every lattice cell is wrapped
+// to its period before hashing, so the volumes repeat exactly. uK 0 = 128^3 base shapes, 1 = 64^3 detail.
+const FS_CNOISE=`#version 300 es
+precision highp float;precision highp int;
+uniform int uK,uZ;out vec4 o;
+#define ZERO min(uZ,0)
+#define LO0 vec2(0.22,0.129)
+#define HI0 vec2(0.941,0.831)
+#define GM0 vec2(1.18,1.)
+#define LO1 vec2(0.149,0.012)
+#define HI1 vec2(0.839,0.953)
+#define GM1 vec2(0.94,1.)
+/* pcg3d, Jarzynski & Olano 2020 */
+vec3 cell(ivec3 c,int per,int seed){uvec3 v=uvec3((c+per)%per);v.z+=uint(seed)*1009u;
+  v=v*1664525u+1013904223u;v.x+=v.y*v.z;v.y+=v.z*v.x;v.z+=v.x*v.y;v^=v>>16u;v.x+=v.y*v.z;v.y+=v.z*v.x;v.z+=v.x*v.y;
+  return vec3(v>>8u)*(1./16777216.);}
+/* inverted Worley: 1 at a feature point, falling to 0 one cell away */
+float worley(vec3 p,int per,int seed){vec3 q=p*float(per),f=fract(q);ivec3 i=ivec3(floor(q));float m=1.;
+  for(int k=ZERO;k<27;k++){ivec3 g=ivec3(k%3,(k/3)%3,k/9)-1;vec3 d=vec3(g)+cell(i+g,per,seed)-f;m=min(m,dot(d,d));}
+  return 1.-sqrt(m);}
+/* gradient noise, about -0.7..0.7 */
+float perlin(vec3 p,int per,int seed){vec3 q=p*float(per),f=fract(q),u=f*f*f*(f*(f*6.-15.)+10.);ivec3 i=ivec3(floor(q));float s=0.;
+  for(int k=ZERO;k<8;k++){ivec3 g=ivec3(k&1,(k>>1)&1,k>>2);vec3 w=mix(1.-u,u,vec3(g));s+=w.x*w.y*w.z*dot(cell(i+g,per,seed)*2.-1.,f-vec3(g));}
+  return s;}
+void main(){
+  vec3 p=vec3(gl_FragCoord.xy,float(uZ)+0.5)/(uK==0?128.:64.);
+  vec4 w=vec4(0);for(int n=ZERO;n<(uK==0?4:3);n++)w[n]=worley(p,4<<n,n+uK*4);
+  /* base: 4 octaves of Perlin; detail: 3 warp components, then 3 octaves of ridges along the warped position */
+  float pn=0.,rg=0.;vec3 wp=vec3(0);
+  for(int j=ZERO;j<(uK==0?4:6);j++){int oct=uK==0?j:max(j-3,0);
+    float v=perlin(uK==1&&j>=3?p+wp*0.16:p,4<<oct,20+j+uK*10);
+    if(uK==0)pn+=v*exp2(-float(oct));
+    else if(j<3)wp[j]=v;
+    else{float t=1.-min(abs(v)*2.5,1.);rg+=t*t*(oct==0?0.57:oct==1?0.29:0.14);}}
+  vec2 c;
+  if(uK==0){float wl=dot(w.xyz,vec3(0.625,0.25,0.125)),pl=clamp(0.25+pn*0.9,0.,1.);
+    /* Perlin-Worley: Perlin fBm lifted by the Worley billows (Schneider 2015) */
+    c=vec2(wl+pl*(1.-wl),dot(w.yzw,vec3(0.625,0.25,0.125)));}
+  else c=vec2(dot(w.xyz,vec3(0.625,0.25,0.125)),rg);
+  /* measured stretch: the 0.05 % tails to 0 and 1, then a gamma that puts the mean at 0.5 */
+  vec2 lo=uK==0?LO0:LO1,hi=uK==0?HI0:HI1,gm=uK==0?GM0:GM1;
+  o=vec4(pow(clamp((c-lo)/(hi-lo),0.,1.),gm),0,1);}`;
 // finished tiles of a high-resolution render (see startRender)
 const FS_POST=`#version 300 es
 precision highp float;precision highp int;precision highp sampler2D;
@@ -1704,8 +1752,9 @@ precision highp float;precision highp sampler2DArray;uniform sampler2DArray uA,u
 layout(location=0) out vec4 a;layout(location=1) out vec4 b;layout(location=2) out vec4 c;
 void main(){ivec2 p=ivec2(gl_FragCoord.xy);a=texelFetch(uA,ivec3(p,uK),0);b=texelFetch(uA,ivec3(p,uK+4),0);c=texelFetch(uR,ivec3(p,uK),0);}`],{...noF,small:true}),
   P_REPRO=prog('reprojection',[FS_REPRO],{...noF,small:true}),P_RCAS=prog('sharpening',[FS_RCAS],{small:true}),
-  P_PICK=prog('GPU picking',[sceneSrc('PICK LITE')],noF),P_POST=prog('tiled render',[FS_POST],{...noF,small:true});
-const P_MAIN=[P_BAKE,extF?P_LIVEB:P_LIVE,P_DISP,P_SHAD,P_PREB,extF?P_SCENEB:P_SCENE,...P_CMAP,P_REPRO,P_RCAS,P_GIR,P_GIG,P_GIF,P_PICK,P_POST],P_LATE=[P_LIVE,P_PRE,P_SCENE],P_ALL=[...new Set([...P_MAIN,...P_LATE])];
+  P_PICK=prog('GPU picking',[sceneSrc('PICK LITE')],noF),P_POST=prog('tiled render',[FS_POST],{...noF,small:true}),
+  P_CNOISE=[prog('cloud noise',[FS_CNOISE],{small:true,used:false})];
+const P_MAIN=[P_BAKE,extF?P_LIVEB:P_LIVE,P_DISP,P_SHAD,P_PREB,extF?P_SCENEB:P_SCENE,...P_CMAP,P_REPRO,P_RCAS,...P_CNOISE,P_GIR,P_GIG,P_GIF,P_PICK,P_POST],P_LATE=[P_LIVE,P_PRE,P_SCENE],P_ALL=[...new Set([...P_MAIN,...P_LATE])];
 // a few at a time, first things first, so the ones the picture waits for don't share the processor with the rest
 const PAR=extPar?clamp((navigator.hardwareConcurrency||4)>>1,2,4):1;
 function startBuilds(){let n=0;for(const P of P_ALL)if(P.st===1)n++;for(const P of P_MAIN){if(n>=PAR)break;if(P.st===0){build(P);n++}}}
@@ -1734,6 +1783,14 @@ let thumbAcc=[null,null],thumbOut=null;
 // 1x1 stand-in bound to the prepass sampler whenever the prepass is not in use
 const dummyTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,dummyTex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4));
 gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+
+/* v18 cloud noise volumes (see FS_CNOISE): RG8, so no float extension is needed */
+const CNV=[128,64].map(N=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_3D,t);gl.texStorage3D(gl.TEXTURE_3D,Math.log2(N)+1,gl.RG8,N,N,N);
+  gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  for(const w of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T,gl.TEXTURE_WRAP_R])gl.texParameteri(gl.TEXTURE_3D,w,gl.REPEAT);return {t,N}}),
+  cnTex=CNV[0].t,cdTex=CNV[1].t,cn={k:0,z:0,done:false,fb:null};
+const dummy3D=gl.createTexture();gl.bindTexture(gl.TEXTURE_3D,dummy3D);gl.texImage3D(gl.TEXTURE_3D,0,gl.RG8,1,1,1,0,gl.RG,gl.UNSIGNED_BYTE,new Uint8Array(4));
+gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
 
 /* terrain cache: 8 nested layers of BN^2 heights around the camera (see bakedH in the shader) */
 const BN=1024,BL=8,BE0=600;let bakeTex=null,bakeFb=null;const bakeL=new Float32Array(BL*4);
@@ -1989,6 +2046,9 @@ function setUniforms(p,o){
   {const g=o.gi,w=g?0:(gi.ok&&useBake&&S.render.bounce!==false?gi.w:0),t=g?g.tex:w>0?giTex:null;gl.activeTexture(gl.TEXTURE6);gl.bindTexture(gl.TEXTURE_2D_ARRAY,t||dummyArr);
    gl.uniform1i(U(p,'uGi'),6);gl.uniform1f(U(p,'uGiW'),w);gl.uniform4fv(U(p,'uGiL'),g?giNewL:giCurL);gl.uniform4fv(U(p,'uGiO'),PK.giO);gl.uniform4fv(U(p,'uGiB'),PK.giB)}
   gl.uniform1i(U(p,'uPreOn'),usePre?1:0);gl.uniform1f(U(p,'uPreCell'),o.preCell||PC);gl.uniform1i(U(p,'uSample'),o.sample|0);
+  /* v18 cloud noise on units 8 and 9, a blank volume until it is complete */
+  gl.activeTexture(gl.TEXTURE8);gl.bindTexture(gl.TEXTURE_3D,cn.done?cnTex:dummy3D);gl.uniform1i(U(p,'uCN'),8);
+  gl.activeTexture(gl.TEXTURE9);gl.bindTexture(gl.TEXTURE_3D,cn.done?cdTex:dummy3D);gl.uniform1i(U(p,'uCD'),9);gl.uniform1f(U(p,'uCNOn'),cn.done?1:0);
   gl.activeTexture(gl.TEXTURE0);
   gl.uniform4fv(U(p,'uMtn'),PK.M);gl.uniform1i(U(p,'uMtnCount'),PK.nMt);gl.uniform1f(U(p,'uMaxH'),PK.maxH);
   const Wt=S.water;gl.uniform1i(U(p,'uWaterOn'),Wt.on?1:0);gl.uniform1f(U(p,'uWaterLevel'),Wt.level);gl.uniform1f(U(p,'uWaves'),Wt.waves);
@@ -2137,6 +2197,26 @@ function updateCloudMap(){
   if(K.shafts>0&&(redo||rk!==cm.rayKey)){cm.rayKey=rk;
     gl.bindFramebuffer(gl.FRAMEBUFFER,cmRay.f);gl.viewport(0,0,cmRay.w,cmRay.h);gl.useProgram(P_CMAP[2].prog);setUniforms(P_CMAP[2],{res:[cmRay.w,cmRay.h],cmBake:true,frame:frameNo++});
     gl.uniform4f(U(P_CMAP[2],'uBakeDst'),o[0],o[1],0,2);gl.drawArrays(gl.TRIANGLES,0,3)}
+}
+/* ---------------- v18 cloud noise upkeep ---------------- */
+// Built once. A budget per frame: a 128^2 slice costs 4 units, a 64^2 one 1 (about the ratio of their pixels). The mip chain of
+// each volume is made after its last slice and ends the frame's share.
+const cloudReady=()=>cn.done||off(P_CNOISE[0]);
+function updateCloudNoise(now){
+  const P=P_CNOISE[0];if(cn.done||!can(P))return;
+  let n=now>=1e9?1e9:booting?24:gpuT.iv>28?4:8;
+  if(!cn.fb)cn.fb=gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER,cn.fb);gl.useProgram(P.prog);
+  while(n>0&&!cn.done){const V=CNV[cn.k];
+    gl.framebufferTextureLayer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,V.t,0,cn.z);gl.viewport(0,0,V.N,V.N);
+    gl.uniform1i(U(P,'uK'),cn.k);gl.uniform1i(U(P,'uZ'),cn.z);gl.drawArrays(gl.TRIANGLES,0,3);n-=cn.k?1:4;
+    if(++cn.z>=V.N){
+      /* detach before the mip chain reads the volume */
+      gl.framebufferTextureLayer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,null,0,0);
+      gl.activeTexture(gl.TEXTURE8+cn.k);gl.bindTexture(gl.TEXTURE_3D,V.t);gl.generateMipmap(gl.TEXTURE_3D);gl.activeTexture(gl.TEXTURE0);
+      cn.z=0;if(++cn.k>=CNV.length)cn.done=true;else if(now<1e9)n=0}}
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  if(cn.done){gl.deleteFramebuffer(cn.fb);cn.fb=null;if(S.sky.cloudVol&&S.sky.cloudCover>.01)markDirty()}
 }
 /* ---------------- v17 bounce light upkeep ---------------- */
 // Small tasks, one per frame while the view moves (more when it is still): sunlit ground of each layer, then the gather in
@@ -2390,8 +2470,8 @@ function frame(now){
   requestAnimationFrame(frame);markGpu();
   frameK++;pollPrograms();pollPick();gpuPoll();
   const dt=Math.min(.1,(now-lastT)/1000);lastT=now;
-  if(rj){updateBake(now);updateShadow(now);updateCloudMap();updateGi(now,true);updateRender(now,dt);updateRing(false);return}   // v11: a high-res render owns the GPU until it is done
-  updateFly(dt);updateCamAnim(now);updateBrush(dt);updateErosion(now,dt);updateBake(now);updateShadow(now);updateCloudMap();
+  if(rj){updateBake(now);updateShadow(now);updateCloudNoise(now);updateCloudMap();updateGi(now,true);updateRender(now,dt);updateRing(false);return}   // v11: a high-res render owns the GPU until it is done
+  updateFly(dt);updateCamAnim(now);updateBrush(dt);updateErosion(now,dt);updateBake(now);updateShadow(now);updateCloudNoise(now);updateCloudMap();
   const moving=interacting||now-lastChange<150||flying();updateGi(now,moving);
   if(ok(P_PICK)&&!P_PICK.used&&!booting&&boot.main()&&sceneProg(1,bakeOn()).used&&can(P_PICK))warmUp(P_PICK,pickT.f);
   const hide=exportPending;
