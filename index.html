@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Mesa — worlds made of math</title>
+<meta name="claude:search" content="A 3D landscape composer that runs in the browser, in the spirit of Bryce 3D. Build mountains, water, objects and skies with realistic volumetric clouds, drag the sun, fly around, and render large still images. Full-screen view with floating tool bars.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
@@ -229,6 +230,15 @@ body.noui #bar,body.noui #panel,body.noui #dots,body.noui #ring,body.noui #gizmo
       JCGT 2017; path regularisation idea, Kaplanyan & Dachsbacher (2013). The average-reflectance fit is our own.
   - Volumetric clouds: Henyey-Greenstein phase + energy-conserving scattering integration
       (Sébastien Hillaire, "Physically Based Sky, Atmosphere and Cloud Rendering in Frostbite", SIGGRAPH 2016).
+  - Cloud noise volumes (v18): own code. Perlin noise (Perlin 1985, 2002), cellular noise (Worley, SIGGRAPH 1996),
+      Perlin-Worley and Worley fBm layout after Schneider, "The Real-Time Volumetric Cloudscapes of Horizon Zero Dawn"
+      (SIGGRAPH 2015); ridged fBm after Musgrave (Texturing & Modeling); hash pcg3d (Jarzynski & Olano, above).
+  - Cloud shape (v18): own code, after the layout in Andrew Schneider's Nubis talks (SIGGRAPH 2015, 2017) and Hillaire 2016:
+      coverage x height profile, carved by Perlin-Worley billows, then by finer detail. The march uses the field as a
+      distance guide, as in sphere tracing (Hart 1996).
+  - Cloud light (v18): own code. Growing taps toward the sun: Schneider 2015; scattering octaves: Wrenninge, Kulla & Lundqvist,
+      "Oz: The Great and Volumetric" (SIGGRAPH Talks 2013) and Hillaire 2016; dark creases: the in-scatter idea of Schneider 2017;
+      light through thick cloud: the two-stream 1/(1+k tau) law of atmospheric optics.
   - Cloud shadow map (v17): own code; a sun-projected map of the light that gets through the cloud slab (Beer's law),
       in the spirit of the cloud shadow maps in Hillaire 2016 (above); light shafts read a table of its
       averages along lines from the camera (cf. epipolar sampling, Engelhardt & Dachsbacher, I3D 2010).
@@ -263,6 +273,8 @@ body.noui #bar,body.noui #panel,body.noui #dots,body.noui #ring,body.noui #gizmo
       Inigo Quilez, "Soft shadows in raymarched SDFs", "Sphere - soft shadow" and "Sphere ambient occlusion" (iquilezles.org, MIT);
       closest approach triangulated between march steps after Sebastian Aaltonen (Claybook, GDC 2018). The closed-form
       silhouettes of ellipsoid, box and cylinder are our own derivation.
+  - High cirrus (v18): own code. Stretched, domain-warped noise on a curved shell (warping after Inigo Quilez, "Domain
+      warping"), octaves faded by pixel footprint (his "Filtering procedural textures"), Henyey-Greenstein forward glow.
   - Live-frame reprojection (v13): checkerboard rendering (El Mansouri, "Rendering Rainbow Six Siege", GDC 2016) and
       reprojection of the previous frame by depth with neighbourhood colour clamping (Karis, "High Quality Temporal
       Supersampling", SIGGRAPH 2014). Own code.
@@ -311,12 +323,12 @@ const VS=`#version 300 es
 out vec2 vUv;void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));vUv=p;gl_Position=vec4(p*2.-1.,0.,1.);}`;
 
 const FS_SCENE=`
-precision highp float;precision highp int;precision highp sampler2D;precision highp sampler2DArray;
+precision highp float;precision highp int;precision highp sampler2D;precision highp sampler2DArray;precision highp sampler3D;
 uniform vec2 uRes;uniform int uFrame;uniform float uBlend;uniform sampler2D uPrev;
 uniform vec3 uCamPos;uniform mat3 uCamMat;uniform float uFov,uAperture,uFocus;uniform int uQuality;
 uniform vec3 uSunDir,uSunCol,uDiscCol;uniform float uDiscSize,uSunLvl,uNight;
 uniform vec3 uZenith,uHorizon;uniform float uCloudCover,uCloudSize,uCloudHeight,uCloudSoft,uCloudDark,uCloudThick;uniform int uCloudVol;
-uniform float uHaze,uFogDensity,uFogHeight,uShafts,uStars;uniform vec3 uFogCol;
+uniform float uCirrus;uniform float uHaze,uFogDensity,uFogHeight,uShafts,uStars;uniform vec3 uFogCol;
 uniform float uTHeight,uTScale,uTGain,uTErode,uTRidge,uTTerrace,uTStep;uniform int uTOct;uniform vec2 uTSeed;
 uniform vec4 uGully;uniform vec2 uGullyAlt;
 uniform vec3 uCLow,uCRock,uCRock2,uCSnow;uniform float uSnowLine,uGrass;
@@ -336,6 +348,11 @@ uniform ivec4 uFx;
 uniform sampler2D uCMap;uniform vec4 uCMapL,uCMapS;
 /* shaft table (unit 7): mean of the cloud map along a line from the camera, by direction (x) and length (y, log); see raySun */
 uniform sampler2D uCRay;
+/* v18 tiling cloud noise (units 8, 9; built by FS_CNOISE, every channel 0..1 with mean 0.5): uCN r = Perlin-Worley billows,
+   g = finer inverted Worley (erosion); uCD r = billow detail, g = warped ridges (wisps). uCNOn = 0 until both are complete */
+uniform highp sampler3D uCN,uCD;uniform float uCNOn;
+/* v18 cloud coverage (unit 10): cloudRaw at 4 octaves over a wide window. uCRawL = window centre xz, 1/extent, 1 = valid */
+uniform sampler2D uCRaw;uniform vec4 uCRawL;
 /* v17 bounce-light map (unit 6): 4 nested layers of 1.2, 4.8, 19 and 77 km. Slices 0-3: rgb = sunlight returned by the land
    around (per unit of sun colour), a = share of the sky that is visible; 4-7: xy = lean of that sky, zw = lean of that light;
    8-11: rgb = sunlit ground colour, a = height below which the sun is blocked. uGiW = fade-in (0 = no map) */
@@ -721,18 +738,49 @@ float calcAO(vec3 p,vec3 n,int id){
 vec3 ambient(){return mix(uHorizon,uZenith,0.6)*0.9+0.01;}
 float cloudRaw(vec2 xz,int o){vec2 q=xz*0.0011/uCloudSize+vec2(5.3,1.7);return fbm2(q,o)*0.75+0.5;}
 float cloudCov(float raw){float thr=mix(0.95,0.15,uCloudCover);return smoothstep(thr,thr+mix(0.02,0.45,uCloudSoft),raw);}
-#ifndef NOSHADE
-// volumetric cloud density: the same 2D coverage field, given a flat base and a domed top, plus 3D detail
-float gCw=0.;   /* v17: extra softness of the density edge, as much as the field changes over one march step (moving frames: few steps, no slices) */
-float cloudDens(vec3 p,int o){
-  float hf=(p.y-uCloudHeight)/uCloudThick;if(hf<0.||hf>1.)return 0.;
-  float thr=mix(0.95,0.15,uCloudCover);float r=cloudRaw(p.xz,o);
-  if(o>3)r+=0.08*noise3(p*(0.0055/uCloudSize));
-  float s=r-thr-hf*hf*0.32-(1.-smoothstep(0.,0.12,hf))*0.1;
-  return clamp(s/(mix(0.03,0.35,uCloudSoft)+gCw),0.,1.);
-}
+#if !defined(NOSHADE)||defined(CLOUDMAP)
+/* ----- v18 volumetric cloud shape. One signed field s (> 0 inside), built from large to small: where the clouds are (cloudRaw's map),
+   minus a dome that costs more the higher you go (so small clouds stay low and only the big ones tower), pushed in and out by 3D
+   billows, then by fine detail. Density is s over the width of the edge. */
+/* coverage: one fetch inside the window, the noise itself outside, the same field in both, cross-faded */
+float cloudCR(vec2 xz){vec2 u=(xz-uCRawL.xy)*uCRawL.z;float m=max(abs(u.x),abs(u.y)),k=uCRawL.w*(1.-smoothstep(0.46,0.49,m)),r=0.;
+  if(k>0.)r=textureLod(uCRaw,u+0.5,0.).r;
+  if(k<1.)r=mix(cloudRaw(xz,4),r,k);
+  return r;}
+float cloudW(){return mix(0.008,0.36,uCloudSoft*uCloudSoft);}   /* width of the edge, in units of the field */
+/* how tall the slab is for the width of its clouds: 0 up to 900 m at size 1, 1 from 2000. Tall clouds would be straight columns
+   (the same outline pulled up), so they get larger and deeper billows, sloping shoulders, and an outline that wanders with height */
+float cloudTall(){return smoothstep(900.,2000.,uCloudThick/uCloudSize);}
+float cloudAmp(){return 0.2+0.12*smoothstep(600.,2000.,uCloudThick/uCloudSize)+0.08*cloudTall();}
+#define CLOUD_A (0.05+0.5*cloudAmp())   /* the most that noise can add to the body */
+/* the large form alone; hf = height in the slab, 0..1. The half-density line stays where v17 had it at any softness */
+float cloudBody(vec2 xz,float hf){float h2=hf*hf,h4=h2*h2,K=cloudTall(),Z=1.-smoothstep(0.3,0.9,uCloudSize);   /* (Z: small clouds stay low rather than grow into pillars) */
+  if(K>0.){vec2 a=xz/uCloudSize;a=hf*vec2(7.,5.5)+vec2(dot(a,vec2(0.0021,0.0013)),dot(a,vec2(-0.0011,0.0023)));xz+=K*260.*uCloudSize*(1.-0.8*Z)*min(hf*2.,1.)*sin(a);}
+  return cloudCR(xz)-K*hf*(0.3*(1.-hf)+0.45*Z)-mix(0.95,0.15,uCloudCover)-0.5*(mix(0.03,0.35,uCloudSoft)-cloudW())-0.3*h2-0.9*h4*h4;}
+/* a turned copy of the noise volume: a level cut through it never repeats, so its tiles can't be seen */
+const mat3 CLOUD_M=mat3(0.6572,0.5163,-0.5491,-0.7071,0.6533,-0.2706,0.2190,0.5661,0.7947);
+/* the body b plus noise. lod = mip level of the base volume (texel 11 m x size); fine: with the smallest detail */
+/* close up only: weight and mip level of one more octave (cells of 15, 7 and 4 m), set by the march; what it adds, for the light */
+float gNear=0.,gNearL=0.,gFin=0.;
+float gBil=0.;   /* what the billows added in the last call, for the light */
+float cloudField(vec3 p,float b,float hf,float lod,bool fine){
+  float sc=pow(uCloudSize,0.7)*(1.+0.6*cloudTall()*smoothstep(0.3,0.9,uCloudSize));vec3 q=CLOUD_M*p/(1500.*sc);
+  vec2 n=mix(vec2(0.5),textureLod(uCN,q,lod).rg,uCNOn)-0.5;
+  float up=smoothstep(0.02,0.35,hf);gFin=0.;
+  float s=b+mix(0.6,1.,up)*cloudAmp()*n.x;
+  /* smaller billows grow on the cloud, not in the air around it (loose specks) */
+  float k=smoothstep(-0.08,0.02,s);s+=0.14*n.y*k*mix(0.7,1.,up);gBil=s-b;
+  if(fine&&s>-0.08&&s<cloudW()+0.1){vec2 d=mix(vec2(0.5),textureLod(uCD,q*7.1+n.x*0.05,lod+0.8).rg,uCNOn)-0.5;
+    s+=k*mix(mix(-0.08,-0.22,uCloudSoft)*d.y,0.11*d.x,up*(1.-uCloudSoft*uCloudSoft));
+    if(gNear>0.){vec2 e=mix(vec2(0.5),textureLod(uCD,q*25.3+d.x*0.1,gNearL).rg,uCNOn)-0.5;gFin=gNear*(mix(-e.y,e.x,up)+0.5*d.x);s+=k*gNear*mix(-0.03*e.y,0.05*e.x,up);}}
+  /* the base: flat, a little ragged, soft over some tens of metres */
+  return min(s,cloudW()*(hf*max(uCloudThick*0.02,6.)-0.7+n.x*1.6+n.y*0.8));}
+/* density 0..1: the reference (stills and the tester), and a cheaper one for light and far samples */
+float cloudDen(vec3 p,float lod,bool fine){float hf=(p.y-uCloudHeight)/uCloudThick;if(hf<0.||hf>1.)return 0.;
+  float b=cloudBody(p.xz,hf);if(b<-CLOUD_A)return 0.;return clamp(cloudField(p,b,hf,lod,fine)/cloudW(),0.,1.);}
+float cloudDensity(vec3 p){return cloudDen(p,0.,true);}
 #endif
-float cloudSl(){return 0.016*(0.6+0.8*uCloudDark);}   // extinction per metre at full density
+float cloudSl(){return 0.016*(0.6+0.8*uCloudDark)*mix(3.6,0.8,uCloudSoft);}   // extinction per metre at full density
 #define CM_LOD 10.
 #if !defined(NOSHADE)||defined(GIRAD)
 /* v17: how much sunlight reaches p through the clouds, from the baked map: points on one sun ray share one texel, so the
@@ -770,30 +818,113 @@ vec3 sky(vec3 rd,bool disc){
   if(uStars>0.&&uNight>0.){vec3 q=rd*420.;float h=hash3(floor(q));float st=smoothstep(0.9965,1.,h);col+=vec3(st)*uStars*uNight*3.*smoothstep(0.,0.12,y);}
   return col;
 }
+/* v18 high cirrus: one thin ice sheet 8 km up on a gently curved shell, so it runs down to the horizon without an edge. Pure 2D and no
+   randomness: moving and still frames are the same code. Each streak octave fades to its mean when it gets finer than the pixel. */
+#define CIRRUS
+float cirrusOct(vec2 q,vec2 f,vec2 fp){float k=1.-smoothstep(0.3,0.8,max(fp.x*f.x,fp.y*f.y));return k>0.?noised(q*f).x*k:0.;}
+vec4 cirrus(vec3 ro,vec3 rd,float tEnd){
+  const float R=2e6,H=8000.;
+  if(uCirrus<=0.||rd.y<-0.03||ro.y>H-200.)return vec4(0);
+  float b=(R+ro.y)*rd.y,c=(H-ro.y)*(2.*R+H+ro.y),sq=sqrt(b*b+c),t=b>0.?c/(b+sq):sq-b;   /* (this form keeps its digits in floats) */
+  if(t>tEnd)return vec4(0);
+  const mat2 W=mat2(0.82,0.57,-0.57,0.82);vec2 q=W*(ro.xz+rd.xz*t)*0.001;   /* km; x along the wind */
+  /* pixel footprint on the sheet, per wind axis: stretched along the view direction where the sheet is seen at a slant */
+  vec2 r=W*normalize(rd.xz+vec2(1e-5));float si=sq/(R+H);vec2 fp=t*0.001*(2.*tan(uFov*0.5)/uRes.y)*sqrt(1.+r*r*(1./(si*si)-1.));
+  /* wind that bends (broad) and hooks (changes mostly along the streak, so the lines curve without folding into marble) */
+  float w=noised(q*0.045+vec2(3.1,7.7)).x;
+  float m=noised(q*vec2(0.085,0.08)+vec2(11.3,2.9)).x;
+  float patchy=0.85*m+0.6*w;
+  vec2 s=vec2(q.x,q.y+w*3.+m*0.8+m*m*0.5);
+  /* fraying: small ragged eddies that pull the fibres out of line, so they are ice and not ruled lines */
+  float fr=cirrusOct(s+vec2(6.4,9.2),vec2(0.75,1.3),fp);
+  s.y+=fr*0.14;
+  /* a soft body, combed by two sets of fine fibres that trail off it at a slight angle */
+  float s1=cirrusOct(s+vec2(4.2,1.3),vec2(0.13,0.75),fp);
+  vec2 s2q=vec2(s.x,s.y+s1*0.16+0.1*s.x);float s2=cirrusOct(s2q+vec2(8.6,3.1),vec2(0.36,2.3),fp);
+  float s3=cirrusOct(vec2(s.x+fr*0.35,s2q.y+s2*0.07-0.04*s.x),vec2(1.5,9.0),fp);
+  float body=clamp(0.34+0.8*s1+0.25*s2,0.,1.);
+  float fib=max(0.7+0.6*s2+0.55*s3+0.3*fr,0.);fib*=fib;
+  /* seen from below (up) the sheet is thin ice: a veil fills the gaps, strands are only somewhat denser than it, and their width
+     and strength drift along their length. Toward the horizon, where the slant packs them together, they keep full contrast. */
+  float up=smoothstep(0.12,0.5,rd.y);
+  float strand=smoothstep(-0.6,0.8,s2+0.8*s3+0.7*fr)*clamp(0.6+1.1*s1+0.9*fr,0.,1.);
+  float mask=smoothstep(0.35-0.9*uCirrus,0.95-0.75*uCirrus,patchy);
+  float veil=smoothstep(-0.4,0.8,w*0.6+patchy*0.8)*max(0.75+0.4*s1+mix(0.4*s2+0.35*s3+0.3*fr,0.,0.6*up),0.)*0.2*uCirrus;
+  float d=mask*(mix(body*body,0.2+0.8*body*body,up)*mix(fib,0.7+0.55*strand,up))*(0.9+0.5*m)+veil;
+  float al=(1.-exp(-d*0.85))*mix(0.78,0.55,up);
+  /* ice: lit by the sun, with a strong forward glow; 8 km up it keeps its sun longer than the ground does */
+  float low=(1.-smoothstep(0.,0.25,uSunDir.y))*(1.-uNight);
+  vec3 col=uSunCol*(0.5+0.07*hg(dot(rd,uSunDir),0.7))*(1.+0.7*low)+ambient()*0.55;
+  col=mix(col,uHorizon,1.-exp(-t*uHaze*0.000014));
+  return vec4(col,al*exp(-t*0.000007)*smoothstep(-0.01,0.07,rd.y));
+}
+/* ----- v18 cloud light. Sun: optical depth from a few taps whose spacing grows toward the sun (first ones near, so billows shade each
+   other; the last one far, so a cloud shades itself), each blurred as wide as its share of the cone. That depth goes through three
+   octaves of scattering, each reaching deeper and more even in direction than the one before. Sky and ground: from how much cloud lies above. */
+vec3 cloudPhase(float mu){return vec3(mix(hg(mu,-0.2),min(hg(mu,0.85),20.),0.45),mix(hg(mu,-0.12),hg(mu,0.5),0.5),mix(1.,hg(mu,0.25),0.5));}
+/* metres of full-density cloud toward the sun. Moving and still frames cover the same distance, with 3 or 4 taps
+   (the few start a little deeper: matched to the many) */
+float cloudSunDepth(vec3 p,float lod){
+  const int N=HQ?4:3;const float G=HQ?2.8:3.;float len=uCloudThick*(HQ?0.0253:0.065),a=0.,ld=HQ?0.:0.12/cloudSl(),w=cloudW();
+  for(int i=ZERO;i<N;i++){float t=a+len*0.5;vec3 q=p+uSunDir*t;float hf=(q.y-uCloudHeight)/uCloudThick;if(hf>=1.)break;
+    float s=cloudBody(q.xz,max(hf,0.)),r=max(t,6.*exp2(lod))*0.0006;
+    if(i<N-1&&s>-CLOUD_A&&s<w+CLOUD_A)s=cloudField(q,s,max(hf,0.02),lod+float(i)*(HQ?0.7:1.),false);
+    ld+=len*clamp((s-0.5*w)/(w+r)+0.5,0.,1.);a+=len;len*=G;}
+  return ld;}
+/* light that a bit of cloud at p sends to the eye. ph = the three phases, b = the body's field there (more = deeper in, or in a crease),
+   bil = what the billows add to it */
+vec3 cloudLight(vec3 p,float b,float bil,vec3 ph,float sl,float lod){
+  float hf=clamp((p.y-uCloudHeight)/uCloudThick,0.,1.),tau=cloudSunDepth(p,lod)*sl;
+  float cr=smoothstep(-0.14,0.16,b),low=1.-smoothstep(0.05,0.35,uSunDir.y);
+  vec3 sun=uSunCol*mix(vec3(1),vec3(1.05,0.92,0.68),low)*(0.60*ph.x*exp(-tau*0.9)+0.27*ph.y*exp(-tau*(0.28+0.14*low))+0.10*(1.-0.7*low)*ph.z/(1.+0.25*tau))*mix(1.15,0.5,cr)*(1.+0.9*low);
+  /* cloud above p: the body's own height profile, turned round. Two-stream: diffuse light falls off as 1/(1+k tau) */
+  float top=max(min(sqrt(max(b/0.3+hf*hf,0.)),0.95)-hf,0.),V=1./(1.+0.2*sl*uCloudThick*top*(0.4+2.*max(b,0.)));
+  /* ragged bases, seen in the shade only: where the billows make the cloud denser it is darker, the hollows between are lighter */
+  float rag=mix(clamp(exp(-12.*bil),0.4,2.4),1.,smoothstep(0.02,0.25,hf));
+  vec3 skyU=mix(uZenith,vec3(dot(uZenith,vec3(0.3,0.5,0.2))),0.25)*(1.25+0.25*low*(1.-3.*V))+uHorizon*0.12,gnd=(uSunCol*max(uSunDir.y,0.)*(1.-0.75*uCloudCover)+mix(ambient(),uZenith,0.6*low))*vec3(0.20,0.19,0.165);
+  float dn=1.-hf;
+  return sun+(skyU*V*mix(1.,0.55,cr)+uHorizon*0.12*V+gnd*dn*dn*0.4)*rag*(1.-0.45*uCloudDark);}
 vec4 clouds(vec3 ro,vec3 rd,float tEnd){
-  if(uCloudCover<0.01||abs(rd.y)<1e-4)return vec4(0);
+  if(uCloudCover<0.01)return vec4(0);
   vec3 skyA=ambient();
   if(uCloudVol==1){
-    // raymarch the cloud slab; light from two short taps toward the sun (Beer's law), HG phase, Hillaire integration
-    float ta=(uCloudHeight-ro.y)/rd.y,tb=(uCloudHeight+uCloudThick-ro.y)/rd.y;
+    /* march the slab. The field s says how far away the cloud is (it changes by at most about g per metre), so steps are long in clear
+       air and short at the surface. Between two samples s is taken as a straight line and the density under it is integrated
+       exactly, from where the line enters the cloud: few steps, and no slices. */
+    float ry=abs(rd.y)<1e-4?1e-4:rd.y,ta=(uCloudHeight-ro.y)/ry,tb=(uCloudHeight+uCloudThick-ro.y)/ry;
     float t0=max(min(ta,tb),0.),t1=min(min(max(ta,tb),tEnd),t0+9000.);
-    if(t1<=t0)return vec4(0);
-    bool hq=HQ;int N=hq?30:10;float dt=(t1-t0)/float(N);float t=t0+dt*(hq?rnd():0.5);gCw=hq?0.:min(dt*(0.0006*length(rd.xz)/uCloudSize+0.3*abs(rd.y)/uCloudThick),0.3);
-    float mu=dot(rd,uSunDir);float ph=mix(hg(mu,0.6),hg(mu,-0.25),0.4);
-    float sl=cloudSl();vec3 L=vec3(0);float T=1.;
+    if(t1<=t0||t0>40000.)return vec4(0);
+    bool hq=HQ;float TC=hq?0.02:0.1;int N=hq?60:48;float mu=dot(rd,uSunDir);vec3 ph=cloudPhase(mu);
+    float px=2.*tan(uFov*0.5)/uRes.y,sl=cloudSl(),w=cloudW(),A=CLOUD_A,g=0.0012*length(rd.xz)/uCloudSize+(0.7+1.3*cloudTall())*abs(rd.y)/uCloudThick;
+    /* moving: a step may pass through the side of a billow (40 m) no deeper than about a pixel and a half, or outlines break into teeth */
+    float dm=hq?uCloudThick*0.025*(0.7+min(t0*0.00025,3.)):0.,k1=sqrt(max(px,tan(uFov*0.5)*0.004))*12.,gr=hq?0.006:0.,j=hq?ldSample(4).y:0.5;
+    vec3 L=vec3(0),li=vec3(0);float T=1.,Tt=0.,s0=-1.,b0=0.,n0=0.,tp=t0,t=t0+(hq?dm*j:0.);float tn=0.;
     for(int i=ZERO;i<N;i++){
-      vec3 p=ro+rd*t;float d=cloudDens(p,hq?5:4);
-      if(d>0.003){
-        float ld=cloudDens(p+uSunDir*(uCloudThick*0.15),3)*0.4+cloudDens(p+uSunDir*(uCloudThick*0.45),3)*0.6;
-        float Tl=exp(-ld*uCloudThick*0.45*sl)*(1.-exp(-d*8.)*0.5);
-        float hf=(p.y-uCloudHeight)/uCloudThick;
-        vec3 Ls=uSunCol*Tl*ph*0.8+skyA*(0.35+0.65*hf)*(1.-0.6*uCloudDark);
-        float sig=d*sl;float a=exp(-sig*dt);L+=T*(1.-a)*Ls;T*=a;if(T<0.03)break;}
-      t+=dt;}
+      vec3 p=ro+rd*t;float hf=clamp((p.y-uCloudHeight)/uCloudThick,0.,1.),b=cloudBody(p.xz,hf)-max((t-t0)*0.00025-1.6,0.),s=b+A,dt=max(t-tp,1e-3);if(!hq)dm=min(max(k1*sqrt(t+300.),12.)*(1.+5.*float(i*i)/float(N*N)),uCloudThick*0.08);
+      /* (b: clouds thin out over the last 2.6 km of the march, so its end does not cut one) */
+      float lod=log2(max(max(t*px,hq?0.:dm*0.12)/(11.*uCloudSize),1e-3)),fp=t*px/uCloudSize;gNear=1.-smoothstep(1.,3.2,fp);gNearL=max(log2(max(fp,1e-3)),0.);
+      float ww=w*(1.-0.5*gNear)+(hq?0.:0.2*g*dm*min(t*0.001,1.));   /* (seen from close by, the edge is sharper too) */
+      if(s>0.&&(b<ww+A||hf<0.12))s=cloudField(p,b,hf,max(lod,0.),lod<1.5)+(ww-w)*0.5;else if(s<=0.)s=min(s,-0.001);else{s=b;gBil=gFin=0.;}   /* (wider edges keep their middle in place) */
+      if(tn<=0.&&s0<0.&&s>0.&&dt>0.5*dm){tn=t;t=tp+dt*s0/(s0-s);continue;}   /* first contact: look where the line says the surface is, then go on */
+      if(max(s,s0)>0.){
+        float a0=max(s0,0.),a1=max(s,0.),I0=a0<ww?a0*a0/(2.*ww):a0-0.5*ww,I1=a1<ww?a1*a1/(2.*ww):a1-0.5*ww;
+        float d=abs(s-s0)>1e-4?abs(I1-I0)/abs(s-s0):clamp(s/ww,0.,1.);
+        /* where in this stretch the cloud is: light and distance are taken in the middle of it */
+        float e0=s0<0.?s0/(s0-s):0.,e1=s<0.?s0/(s0-s):1.,le=max(e1-e0,0.02);
+        if(d>0.001){float a=exp(-d*sl*dt),v=T*(1.-a),tl=tp+dt*e0+min(0.5*le*dt,0.7*le/(d*sl));
+          if(v>(hq?0.06:0.04)||T>0.99){float m=clamp((tl-tp)/dt,0.,1.),bi=gBil,fn=gFin;li=cloudLight(ro+rd*tl,s0<-0.5?b:mix(b0,b,m),s0<0.?bi:mix(n0,bi,m),ph,sl,max(lod,0.)*1.4+0.5)*clamp(1.+0.75*fn,0.6,1.4);gBil=bi;}   /* (what adds next to nothing reuses the last light) */
+          L+=v*li;Tt+=v*tl;T*=a;if(T<TC)break;}}
+      if(t>=t1)break;
+      s0=s;b0=b;n0=gBil;tp=t;if(tn>t){t=tn;continue;}tn=0.;
+      /* (the slab's lid, hf^8, is far steeper than g: left out, or a ray from above leaps right through the tops)
+         the shortest step that still gets there in time: relaxed near a cloud and near the eye, stricter as steps run out */
+      float fi=float(i)/float(N);t=min(t+max(max((hq?-0.8:-1.3)*(s+0.75*pow(hf,8.))/g,dm+gr*(t-t0)),(hq?mix(0.2,0.9,clamp(-8.*s,0.,1.)):min(0.08+0.8*smoothstep(0.08,0.35,-s),0.9))*(t1-t)/float(N-i)*clamp(t*0.0007+fi*fi,0.1,1.)),t1);}
     float al=1.-T;if(al<0.001)return vec4(0);
-    vec3 c=L/al;c=mix(c,uHorizon,1.-exp(-t0*uHaze*0.00007));
-    return vec4(c,al*exp(-t0*0.00003)*smoothstep(0.,0.04,abs(rd.y)));
+    if(T<TC)al=1.;
+    vec3 c=L/(1.-T);Tt/=1.-T;c=mix(c,sky(vec3(rd.x,max(rd.y,0.)*0.5,rd.z),false),1.-exp(-Tt*uHaze*0.00007));
+    return vec4(c,al*exp(-Tt*0.00003)*(1.-smoothstep(0.35,1.,Tt/40000.)));
   }
+  if(abs(rd.y)<1e-4)return vec4(0);
   float tc=(uCloudHeight-ro.y)/rd.y;if(tc<0.||tc>tEnd)return vec4(0);
   vec2 xz=ro.xz+rd.xz*tc;float raw=cloudRaw(xz,HQ?6:4);float c=cloudCov(raw);if(c<0.002)return vec4(0);
   vec2 sd=normalize(uSunDir.xz+vec2(1e-4));float raw2=cloudRaw(xz+sd*140.*uCloudSize,3)-cloudRaw(xz,3);
@@ -1151,15 +1282,16 @@ vec3 liveRefl(vec3 ro,vec3 rd,float rough){
     vec3 fc=vec3(0);
     if(hw<0.99){
       vec3 alb,n=vec3(0,1,0);float vis=1.;
-      if(kd==3||kd==2){vec3 sd=rd;if(kd==2)sd.y=-sd.y;fc=sky(sd,false);
+      if(kd==3||kd==2){vec3 sd=rd;if(kd==2)sd.y=-sd.y;fc=sky(sd,false);vec4 ci=cirrus(ro,sd,1e9);fc=mix(fc,ci.rgb,ci.a);
         if(uCloudCover>0.01&&sd.y>0.01){   /* the cloud layer from 3 octaves; light from the noise's own slope */
           vec2 cq=(q.xz)*0.0011/uCloudSize+vec2(5.3,1.7);if(kd==2)cq+=sd.xz*(uCloudHeight/sd.y)*0.0011/uCloudSize;
           vec3 f=vec3(0);float b=0.5,fq=w*th*0.0011/uCloudSize,lost=0.;for(int i=ZERO;i<3;i++){float at=sat?exp(-6.*fq*fq):1.;f+=b*at*noised(cq);lost+=b*(1.-at);cq=M2*cq*2.02;b*=0.5;fq*=2.02;}
           float thr=mix(0.95,0.15,uCloudCover),wd=mix(0.02,0.45,uCloudSoft)+w;float cc;if(sat){wd+=lost*0.8;thr-=lost*0.4;}cc=smoothstep(thr-w*0.5,thr-w*0.5+wd,f.x*0.75+0.5);
           vec3 am=ambient();float lt=1.-clamp(0.45-0.25*cc,0.,1.)*0.85;
           vec3 cl=mix(am*0.7*(1.-uCloudDark*0.75)+uSunCol*0.05,uSunCol*1.1+am*0.55,lt)*mix(1.,0.45,uCloudDark*smoothstep(0.4,1.,cc));
-          if(uCloudVol==1)cl=uSunCol*exp(-cc*uCloudThick*0.22*cloudSl())*0.7*mix(hg(dot(sd,uSunDir),0.6),hg(dot(sd,uSunDir),-0.25),0.4)+am*0.6*(1.-0.6*uCloudDark);   /* thick clouds are dark from below (as in clouds()): a storm's mirror image was white */
-          float tcl=uCloudHeight/sd.y;cl=mix(cl,uHorizon,1.-exp(-tcl*uHaze*0.00007));
+          if(uCloudVol==1){float ta=cc*uCloudThick*cloudSl()*0.6,V=1./(1.+0.2*ta);   /* thick clouds are dark from below: cloudLight() at the base, in one step */
+            cl=uSunCol*(0.27*mix(hg(dot(sd,uSunDir),-0.12),hg(dot(sd,uSunDir),0.5),0.5)*exp(-ta*0.28)+0.1*V)+((uZenith*1.2+uHorizon*0.12)*V+am*0.05)*(1.-0.45*uCloudDark);}
+          float tcl=uCloudHeight/sd.y;cl=mix(cl,uCloudVol==1?fc:uHorizon,1.-exp(-tcl*uHaze*0.00007));
           fc=mix(fc,cl,cc*exp(-tcl*0.000035)*smoothstep(0.,0.06,sd.y));}
         if(kd==2){float F=(0.02+0.98*pow(1.-clamp(sd.y+0.04,0.,1.),5.))*smoothstep(0.,4.,tp);fc=mix(uWaterCol*(ambient()*0.55+uSunCol*clamp(uSunDir.y,0.,1.)*0.35),fc,F);}
       }else{
@@ -1337,13 +1469,16 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
         }else{sunny=false;if(u<pr)nthr/=pr;else nthr=vec3(0);}
         if(ray)cont=nthr.x+nthr.y+nthr.z>0.;else{rthr=nthr;rrough=m.rough;}
       }
-    }else{tEnd=1e9;col=sky(rd,sunny);}
+    }else{tEnd=1e9;col=sky(rd,sunny);vec4 ci=cirrus(ro,rd,tEnd);col=mix(col,ci.rgb,ci.a);}
     if(rthr.x+rthr.y+rthr.z>0.)col+=rthr*liveRefl(nro,nrd,rrough);
     if(prim&&uLightCount>0)col+=lightGlow(ro,rd,tEnd);
     if(!prim)col=min(col,vec3(gSoft>0.03?4.:10.));
     vec4 fg=fogParams(ro,rd,tEnd,hqp);
     vec4 cl=clouds(ro,rd,tEnd);
-    acc+=thr*(((col*fg.w+fg.xyz)*(1.-cl.a)+cl.rgb*cl.a)*exp(gRay*(1.-0.5*cl.a)));
+    /* v18: ground fog lies in front of the clouds too. For sky rays its share is known (fogParams without the haze, which clouds() has already
+       applied); where land lies behind a cloud, or the view goes down past the clouds, the fog is mostly behind them: there the cloud goes on top as before */
+    if(tEnd>1e8&&rd.y>0.)col=mix(col,cl.rgb,cl.a)*fg.w+fg.xyz;else col=(col*fg.w+fg.xyz)*(1.-cl.a)+cl.rgb*cl.a;
+    acc+=thr*(col*exp(gRay*(1.-0.5*cl.a)));
     if(!cont)break;
     thr*=nthr*fg.w*(1.-cl.a);ro=nro;rd=nrd;
   }
@@ -1415,14 +1550,15 @@ void main(){ZERO=min(uFrame,0);vec2 uv=gl_FragCoord.xy/uRes;
   float px=uBakeDst.z/uRes.x;float sy=max(uSunDir.y,0.08);float T;
   float R=clamp(uDiscSize*1.6*uCloudHeight/sy,px*0.8,400.);   /* sun disc's penumbra at the ground, at least the filter a texel needs */
   if(uCloudVol==1){
-    float thr=mix(0.95,0.15,uCloudCover),w=mix(0.03,0.35,uCloudSoft);const int N=8;float tau=0.;
+    const int N=8;float tau=0.;
     /* a low sun crosses the slab almost lengthwise; the run is capped so cloud shadows keep a shape at sunset */
-    vec2 run=uSunDir.xz/sy;run*=min(1.,1.2/max(length(run),1e-3))*uCloudThick;
+    vec2 run=uSunDir.xz/sy;run*=min(1.,3.0/max(length(run),1e-3))*uCloudThick;
+    float lod=clamp(log2(px/(11.*uCloudSize)),0.,3.);
     for(int i=ZERO;i<N;i++){float hf=(float(i)+0.5)/float(N);float a=float(i)*2.39996,r=sqrt(fract(float(i)*0.618+0.3))*R;
-      float s=textureLod(uCMap,uv+(run*hf+vec2(cos(a),sin(a))*r)/uBakeDst.z,0.).r-thr-hf*hf*0.32-(1.-smoothstep(0.,0.12,hf))*0.1;
-      tau+=clamp(s/w,0.,1.);}
+      vec2 x=uBakeDst.xy+(uv-0.5)*uBakeDst.z+run*hf+vec2(cos(a),sin(a))*r;
+      tau+=cloudDen(vec3(x.x,uCloudHeight+hf*uCloudThick,x.y),lod,false);}
     tau*=cloudSl()*uCloudThick/float(N)*min(1./sy,1.6);
-    T=mix(exp(-tau),exp(-tau*0.2),0.16);   /* second term: light scattered on through the cloud keeps the cores from going black */
+    T=mix(exp(-tau),exp(-tau*0.07),0.16);   /* second term: light scattered on through the cloud keeps the cores from going black */
   }else{T=0.;
     for(int i=ZERO;i<6;i++){float a=float(i)*2.39996,r=sqrt((float(i)+0.5)/6.)*R;T+=cloudCov(textureLod(uCMap,uv+vec2(cos(a),sin(a))*r/uBakeDst.z,0.).r);}
     T=1.-T/6.*mix(0.72,0.9,uCloudDark);}
@@ -1627,6 +1763,48 @@ void main(){
           if(abs(X.y-uWl)<0.004*dd+0.02)c=mix(clamp(h.rgb,mn-e,mx+e),sp.rgb,0.5);o=vec4(c,dd);return;}}}}}
   o=vec4(sp.rgb,d);
 }`;
+// v18 tiling noise volumes for the clouds, drawn one Z slice at a time (see updateCloudNoise). Every lattice cell is wrapped
+// to its period before hashing, so the volumes repeat exactly. uK 0 = 128^3 base shapes, 1 = 64^3 detail.
+const FS_CNOISE=`#version 300 es
+precision highp float;precision highp int;
+uniform int uK,uZ;out vec4 o;
+#define ZERO min(uZ,0)
+#define LO0 vec2(0.22,0.129)
+#define HI0 vec2(0.941,0.831)
+#define GM0 vec2(1.18,1.)
+#define LO1 vec2(0.149,0.012)
+#define HI1 vec2(0.839,0.953)
+#define GM1 vec2(0.94,1.)
+/* pcg3d, Jarzynski & Olano 2020 */
+vec3 cell(ivec3 c,int per,int seed){uvec3 v=uvec3((c+per)%per);v.z+=uint(seed)*1009u;
+  v=v*1664525u+1013904223u;v.x+=v.y*v.z;v.y+=v.z*v.x;v.z+=v.x*v.y;v^=v>>16u;v.x+=v.y*v.z;v.y+=v.z*v.x;v.z+=v.x*v.y;
+  return vec3(v>>8u)*(1./16777216.);}
+/* inverted Worley: 1 at a feature point, falling to 0 one cell away */
+float worley(vec3 p,int per,int seed){vec3 q=p*float(per),f=fract(q);ivec3 i=ivec3(floor(q));float m=1.;
+  for(int k=ZERO;k<27;k++){ivec3 g=ivec3(k%3,(k/3)%3,k/9)-1;vec3 d=vec3(g)+cell(i+g,per,seed)-f;m=min(m,dot(d,d));}
+  return 1.-sqrt(m);}
+/* gradient noise, about -0.7..0.7 */
+float perlin(vec3 p,int per,int seed){vec3 q=p*float(per),f=fract(q),u=f*f*f*(f*(f*6.-15.)+10.);ivec3 i=ivec3(floor(q));float s=0.;
+  for(int k=ZERO;k<8;k++){ivec3 g=ivec3(k&1,(k>>1)&1,k>>2);vec3 w=mix(1.-u,u,vec3(g));s+=w.x*w.y*w.z*dot(cell(i+g,per,seed)*2.-1.,f-vec3(g));}
+  return s;}
+void main(){
+  vec3 p=vec3(gl_FragCoord.xy,float(uZ)+0.5)/(uK==0?128.:64.);
+  vec4 w=vec4(0);for(int n=ZERO;n<(uK==0?4:3);n++)w[n]=worley(p,4<<n,n+uK*4);
+  /* base: 4 octaves of Perlin; detail: 3 warp components, then 3 octaves of ridges along the warped position */
+  float pn=0.,rg=0.;vec3 wp=vec3(0);
+  for(int j=ZERO;j<(uK==0?4:6);j++){int oct=uK==0?j:max(j-3,0);
+    float v=perlin(uK==1&&j>=3?p+wp*0.16:p,4<<oct,20+j+uK*10);
+    if(uK==0)pn+=v*exp2(-float(oct));
+    else if(j<3)wp[j]=v;
+    else{float t=1.-min(abs(v)*2.5,1.);rg+=t*t*(oct==0?0.57:oct==1?0.29:0.14);}}
+  vec2 c;
+  if(uK==0){float wl=dot(w.xyz,vec3(0.625,0.25,0.125)),pl=clamp(0.25+pn*0.9,0.,1.);
+    /* Perlin-Worley: Perlin fBm lifted by the Worley billows (Schneider 2015) */
+    c=vec2(wl+pl*(1.-wl),dot(w.yzw,vec3(0.625,0.25,0.125)));}
+  else c=vec2(dot(w.xyz,vec3(0.625,0.25,0.125)),rg);
+  /* measured stretch: the 0.05 % tails to 0 and 1, then a gamma that puts the mean at 0.5 */
+  vec2 lo=uK==0?LO0:LO1,hi=uK==0?HI0:HI1,gm=uK==0?GM0:GM1;
+  o=vec4(pow(clamp((c-lo)/(hi-lo),0.,1.),gm),0,1);}`;
 // finished tiles of a high-resolution render (see startRender)
 const FS_POST=`#version 300 es
 precision highp float;precision highp int;precision highp sampler2D;
@@ -1704,8 +1882,9 @@ precision highp float;precision highp sampler2DArray;uniform sampler2DArray uA,u
 layout(location=0) out vec4 a;layout(location=1) out vec4 b;layout(location=2) out vec4 c;
 void main(){ivec2 p=ivec2(gl_FragCoord.xy);a=texelFetch(uA,ivec3(p,uK),0);b=texelFetch(uA,ivec3(p,uK+4),0);c=texelFetch(uR,ivec3(p,uK),0);}`],{...noF,small:true}),
   P_REPRO=prog('reprojection',[FS_REPRO],{...noF,small:true}),P_RCAS=prog('sharpening',[FS_RCAS],{small:true}),
-  P_PICK=prog('GPU picking',[sceneSrc('PICK LITE')],noF),P_POST=prog('tiled render',[FS_POST],{...noF,small:true});
-const P_MAIN=[P_BAKE,extF?P_LIVEB:P_LIVE,P_DISP,P_SHAD,P_PREB,extF?P_SCENEB:P_SCENE,...P_CMAP,P_REPRO,P_RCAS,P_GIR,P_GIG,P_GIF,P_PICK,P_POST],P_LATE=[P_LIVE,P_PRE,P_SCENE],P_ALL=[...new Set([...P_MAIN,...P_LATE])];
+  P_PICK=prog('GPU picking',[sceneSrc('PICK LITE')],noF),P_POST=prog('tiled render',[FS_POST],{...noF,small:true}),
+  P_CNOISE=[prog('cloud noise',[FS_CNOISE],{small:true,used:false})];
+const P_MAIN=[P_BAKE,extF?P_LIVEB:P_LIVE,P_DISP,P_SHAD,P_PREB,extF?P_SCENEB:P_SCENE,...P_CMAP,P_REPRO,P_RCAS,...P_CNOISE,P_GIR,P_GIG,P_GIF,P_PICK,P_POST],P_LATE=[P_LIVE,P_PRE,P_SCENE],P_ALL=[...new Set([...P_MAIN,...P_LATE])];
 // a few at a time, first things first, so the ones the picture waits for don't share the processor with the rest
 const PAR=extPar?clamp((navigator.hardwareConcurrency||4)>>1,2,4):1;
 function startBuilds(){let n=0;for(const P of P_ALL)if(P.st===1)n++;for(const P of P_MAIN){if(n>=PAR)break;if(P.st===0){build(P);n++}}}
@@ -1734,6 +1913,14 @@ let thumbAcc=[null,null],thumbOut=null;
 // 1x1 stand-in bound to the prepass sampler whenever the prepass is not in use
 const dummyTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,dummyTex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4));
 gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+
+/* v18 cloud noise volumes (see FS_CNOISE): RG8, so no float extension is needed. Nearest mip: half the cost of blending two, and the steps don't show */
+const CNV=[128,64].map(N=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_3D,t);gl.texStorage3D(gl.TEXTURE_3D,Math.log2(N)+1,gl.RG8,N,N,N);
+  gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_NEAREST);gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  for(const w of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T,gl.TEXTURE_WRAP_R])gl.texParameteri(gl.TEXTURE_3D,w,gl.REPEAT);return {t,N}}),
+  cnTex=CNV[0].t,cdTex=CNV[1].t,cn={k:0,z:0,done:false,fb:null};
+const dummy3D=gl.createTexture();gl.bindTexture(gl.TEXTURE_3D,dummy3D);gl.texImage3D(gl.TEXTURE_3D,0,gl.RG8,1,1,1,0,gl.RG,gl.UNSIGNED_BYTE,new Uint8Array(4));
+gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
 
 /* terrain cache: 8 nested layers of BN^2 heights around the camera (see bakedH in the shader) */
 const BN=1024,BL=8,BE0=600;let bakeTex=null,bakeFb=null;const bakeL=new Float32Array(BL*4);
@@ -1818,14 +2005,14 @@ const PALETTES={
  alien:{low:'#3fa58f',rock:'#5a3f7a',rock2:'#a66bbf',snow:'#e6f7ff',snowLine:.5,grass:.7},
  volcanic:{low:'#2a2a2a',rock:'#1c1a1a',rock2:'#4a3530',snow:'#d8d8d8',snowLine:.55,grass:.5}};
 const SKY_PRESETS=[
- {n:'Clear day',sun:{az:150,el:48,intensity:2.8,color:'#fff6ea'},sky:{zenith:'#2a62c4',horizon:'#bcd3ec',cloudCover:.38,cloudSize:1,cloudHeight:1000,cloudSoft:.3,cloudDark:.2,cloudVol:true,cloudThick:500,haze:.8,fogDensity:.15,fogHeight:50,fogColor:'#cfdbe8',shafts:.3,stars:0}},
- {n:'Golden hour',sun:{az:235,el:7,intensity:3,color:'#ffe2b8'},sky:{zenith:'#36589a',horizon:'#f0b483',cloudCover:.42,cloudSize:1.2,cloudHeight:950,cloudSoft:.35,cloudDark:.3,cloudVol:true,cloudThick:420,haze:1.3,fogDensity:.45,fogHeight:40,fogColor:'#e8bf98',shafts:.8,stars:0}},
- {n:'Bryce surreal',sun:{az:200,el:24,intensity:2.6,color:'#fff0f5'},sky:{zenith:'#1d2770',horizon:'#e889b5',cloudCover:.55,cloudSize:1.7,cloudHeight:850,cloudSoft:.15,cloudDark:.15,cloudVol:false,cloudThick:450,haze:1,fogDensity:.3,fogHeight:35,fogColor:'#c49bd6',shafts:.4,stars:.3}},
- {n:'Alpine haze',sun:{az:120,el:33,intensity:2.7,color:'#fffaf0'},sky:{zenith:'#4a7cba',horizon:'#e2eaf1',cloudCover:.15,cloudSize:.8,cloudHeight:1100,cloudSoft:.5,cloudDark:.1,cloudVol:false,cloudThick:450,haze:2.4,fogDensity:.9,fogHeight:70,fogColor:'#e4ebf2',shafts:.5,stars:0}},
- {n:'Storm',sun:{az:170,el:22,intensity:1.8,color:'#e8eef5'},sky:{zenith:'#3a4350',horizon:'#8b939b',cloudCover:.82,cloudSize:1.4,cloudHeight:700,cloudSoft:.4,cloudDark:.75,cloudVol:true,cloudThick:900,haze:1.6,fogDensity:.7,fogHeight:60,fogColor:'#9aa2aa',shafts:.9,stars:0}},
- {n:'Sunset fire',sun:{az:260,el:1.5,intensity:3.4,color:'#ffd0a0'},sky:{zenith:'#22224a',horizon:'#ff6c3f',cloudCover:.5,cloudSize:1.1,cloudHeight:900,cloudSoft:.25,cloudDark:.35,cloudVol:false,cloudThick:450,haze:1.1,fogDensity:.4,fogHeight:30,fogColor:'#d9805a',shafts:.7,stars:.2}},
- {n:'Moonlit',sun:{az:30,el:-14,intensity:2.6,color:'#ffffff'},sky:{zenith:'#03060f',horizon:'#13203a',cloudCover:.3,cloudSize:1,cloudHeight:900,cloudSoft:.4,cloudDark:.4,cloudVol:false,cloudThick:450,haze:.8,fogDensity:.5,fogHeight:40,fogColor:'#5a6a8a',shafts:.3,stars:1}},
- {n:'Fog valley',sun:{az:140,el:14,intensity:2.9,color:'#fff4e2'},sky:{zenith:'#5f87c0',horizon:'#e2e7ec',cloudCover:.1,cloudSize:1,cloudHeight:1200,cloudSoft:.5,cloudDark:.1,cloudVol:false,cloudThick:450,haze:1,fogDensity:3,fogHeight:22,fogColor:'#eef1f4',shafts:1,stars:0}}];
+ {n:'Clear day',sun:{az:150,el:48,intensity:2.8,color:'#fff6ea'},sky:{zenith:'#2a62c4',horizon:'#bcd3ec',cloudCover:.32,cloudSize:1,cloudHeight:1000,cloudSoft:.22,cloudDark:.2,cloudVol:true,cloudThick:600,haze:.8,fogDensity:.15,fogHeight:50,fogColor:'#cfdbe8',shafts:.3,stars:0,cirrus:.3}},
+ {n:'Golden hour',sun:{az:235,el:7,intensity:3,color:'#ffe2b8'},sky:{zenith:'#36589a',horizon:'#f0b483',cloudCover:.4,cloudSize:1.4,cloudHeight:950,cloudSoft:.35,cloudDark:.3,cloudVol:true,cloudThick:600,haze:1.3,fogDensity:.45,fogHeight:40,fogColor:'#e8bf98',shafts:.8,stars:0,cirrus:.5}},
+ {n:'Bryce surreal',sun:{az:200,el:24,intensity:2.6,color:'#fff0f5'},sky:{zenith:'#1d2770',horizon:'#e889b5',cloudCover:.43,cloudSize:1.9,cloudHeight:850,cloudSoft:.1,cloudDark:.15,cloudVol:true,cloudThick:1100,haze:1,fogDensity:.3,fogHeight:35,fogColor:'#c49bd6',shafts:.4,stars:.3,cirrus:.3}},
+ {n:'Alpine haze',sun:{az:120,el:33,intensity:2.7,color:'#fffaf0'},sky:{zenith:'#4a7cba',horizon:'#e2eaf1',cloudCover:.24,cloudSize:.7,cloudHeight:1100,cloudSoft:.35,cloudDark:.1,cloudVol:true,cloudThick:350,haze:1.6,fogDensity:.4,fogHeight:70,fogColor:'#e4ebf2',shafts:.5,stars:0,cirrus:.3}},
+ {n:'Storm',sun:{az:170,el:22,intensity:1.5,color:'#e8eef5'},sky:{zenith:'#3a4350',horizon:'#98a0a6',cloudCover:.76,cloudSize:1.6,cloudHeight:750,cloudSoft:.3,cloudDark:.75,cloudVol:true,cloudThick:1200,haze:1.2,fogDensity:.4,fogHeight:60,fogColor:'#8b939a',shafts:.9,stars:0,cirrus:0}},
+ {n:'Sunset fire',sun:{az:260,el:1.5,intensity:3.4,color:'#ffd0a0'},sky:{zenith:'#22224a',horizon:'#ff6c3f',cloudCover:.46,cloudSize:1.2,cloudHeight:900,cloudSoft:.22,cloudDark:.3,cloudVol:true,cloudThick:650,haze:1.1,fogDensity:.4,fogHeight:30,fogColor:'#d9805a',shafts:.7,stars:.2,cirrus:.7}},
+ {n:'Moonlit',sun:{az:30,el:-14,intensity:2.6,color:'#ffffff'},sky:{zenith:'#03060f',horizon:'#13203a',cloudCover:.32,cloudSize:1,cloudHeight:900,cloudSoft:.3,cloudDark:.4,cloudVol:true,cloudThick:550,haze:.8,fogDensity:.5,fogHeight:40,fogColor:'#5a6a8a',shafts:.3,stars:1,cirrus:.25}},
+ {n:'Fog valley',sun:{az:140,el:14,intensity:2.9,color:'#fff4e2'},sky:{zenith:'#5f87c0',horizon:'#e2e7ec',cloudCover:.22,cloudSize:1.8,cloudHeight:1200,cloudSoft:.75,cloudDark:.1,cloudVol:true,cloudThick:300,haze:1,fogDensity:3,fogHeight:22,fogColor:'#eef1f4',shafts:1,stars:0,cirrus:.35}}];
 const TERRAIN_PRESETS=[
  {n:'Alps',t:{height:240,size:300,rough:.5,oct:9,erode:.9,ridge:0,terrace:0,gully:.6,gullySize:.4,gullyDetail:1.5,...PALETTES.alpine},w:{on:true,level:-30}},
  {n:'Red mesas',t:{height:150,size:340,rough:.47,oct:8,erode:.35,ridge:0,terrace:.9,gully:0,gullySize:.2,gullyDetail:1.5,...PALETTES.desert},w:{on:false,level:-40}},
@@ -1840,7 +2027,7 @@ let uidN=10;
 function defaultState(){return {
   v:1,
   sun:{az:292,el:14,intensity:3.3,color:'#ffe9d0',size:.6},
-  sky:{zenith:'#2a5cb8',horizon:'#e9d6c2',cloudCover:.4,cloudSize:1.1,cloudHeight:950,cloudSoft:.3,cloudDark:.3,cloudVol:false,cloudThick:450,haze:.8,fogDensity:.35,fogHeight:40,fogColor:'#cdd6e2',shafts:.7,stars:0},
+  sky:{zenith:'#2a5cb8',horizon:'#e9d6c2',cloudCover:.4,cloudSize:1.1,cloudHeight:950,cloudSoft:.25,cloudDark:.25,cloudVol:true,cloudThick:600,haze:.8,fogDensity:.35,fogHeight:40,fogColor:'#cdd6e2',shafts:.7,stars:0,cirrus:.35},
   terrain:{height:240,size:300,rough:.5,oct:8,erode:.9,ridge:0,terrace:0,gully:0,gullySize:.35,gullyDetail:1.5,seed:[3.1,7.4],...PALETTES.alpine},
   water:{on:true,level:-30,color:'#1d4b5e',waves:1,clarity:.5},
   objects:[],
@@ -1968,7 +2155,7 @@ function setUniforms(p,o){
   gl.uniform1f(U(p,'uCloudSoft'),K.cloudSoft);gl.uniform1f(U(p,'uCloudDark'),K.cloudDark);gl.uniform1f(U(p,'uHaze'),K.haze);
   gl.uniform1i(U(p,'uCloudVol'),K.cloudVol?1:0);gl.uniform1f(U(p,'uCloudThick'),K.cloudThick);
   gl.uniform1f(U(p,'uFogDensity'),K.fogDensity);gl.uniform1f(U(p,'uFogHeight'),K.fogHeight);gl.uniform3fv(U(p,'uFogCol'),hex2lin(K.fogColor));
-  gl.uniform1f(U(p,'uShafts'),K.shafts);gl.uniform1f(U(p,'uStars'),K.stars);
+  gl.uniform1f(U(p,'uShafts'),K.shafts);gl.uniform1f(U(p,'uStars'),K.stars);gl.uniform1f(U(p,'uCirrus'),K.cirrus||0);
   gl.uniform1f(U(p,'uTHeight'),T.height);gl.uniform1f(U(p,'uTScale'),1/T.size);gl.uniform1f(U(p,'uTGain'),T.rough);gl.uniform1f(U(p,'uTErode'),T.erode);
   gl.uniform1f(U(p,'uTRidge'),T.ridge);gl.uniform1f(U(p,'uTTerrace'),T.terrace);gl.uniform1i(U(p,'uTOct'),T.oct);gl.uniform2fv(U(p,'uTSeed'),T.seed);
   const G=gullyParams();gl.uniform4f(U(p,'uGully'),T.gully>0?G.A:0,G.f,G.detail,G.mk);gl.uniform2f(U(p,'uGullyAlt'),G.lo,G.hi);
@@ -1989,6 +2176,11 @@ function setUniforms(p,o){
   {const g=o.gi,w=g?0:(gi.ok&&useBake&&S.render.bounce!==false?gi.w:0),t=g?g.tex:w>0?giTex:null;gl.activeTexture(gl.TEXTURE6);gl.bindTexture(gl.TEXTURE_2D_ARRAY,t||dummyArr);
    gl.uniform1i(U(p,'uGi'),6);gl.uniform1f(U(p,'uGiW'),w);gl.uniform4fv(U(p,'uGiL'),g?giNewL:giCurL);gl.uniform4fv(U(p,'uGiO'),PK.giO);gl.uniform4fv(U(p,'uGiB'),PK.giB)}
   gl.uniform1i(U(p,'uPreOn'),usePre?1:0);gl.uniform1f(U(p,'uPreCell'),o.preCell||PC);gl.uniform1i(U(p,'uSample'),o.sample|0);
+  /* v18 cloud noise on units 8 and 9, a blank volume until it is complete */
+  gl.activeTexture(gl.TEXTURE8);gl.bindTexture(gl.TEXTURE_3D,cn.done?cnTex:dummy3D);gl.uniform1i(U(p,'uCN'),8);
+  gl.activeTexture(gl.TEXTURE9);gl.bindTexture(gl.TEXTURE_3D,cn.done?cdTex:dummy3D);gl.uniform1i(U(p,'uCD'),9);gl.uniform1f(U(p,'uCNOn'),cn.done?1:0);
+  /* v18 cloud coverage on unit 10: whenever a window of it exists (also at night, with cloud shadows off, and in helper passes) */
+  {const w=cm.raw?cmWin(cm.raw):[0,0,1];gl.activeTexture(gl.TEXTURE10);gl.bindTexture(gl.TEXTURE_2D,cm.raw?cmRaw[cm.cur].t:dummyTex);gl.uniform1i(U(p,'uCRaw'),10);gl.uniform4f(U(p,'uCRawL'),w[0],w[1],1/w[2],cm.raw?1:0)}
   gl.activeTexture(gl.TEXTURE0);
   gl.uniform4fv(U(p,'uMtn'),PK.M);gl.uniform1i(U(p,'uMtnCount'),PK.nMt);gl.uniform1f(U(p,'uMaxH'),PK.maxH);
   const Wt=S.water;gl.uniform1i(U(p,'uWaterOn'),Wt.on?1:0);gl.uniform1f(U(p,'uWaterLevel'),Wt.level);gl.uniform1f(U(p,'uWaves'),Wt.waves);
@@ -2102,6 +2294,7 @@ function updateBake(now){
 /* ---------------- v17 cloud shadow map upkeep ---------------- */
 function cloudSlant(){const d=derived().dir,y=Math.max(d[1],.08);return [d[0]/y,d[2]/y]}
 const CQ=.0011,CQ0=[5.3,1.7];   // cloudRaw's scale and offset (keep in step with the shader)
+const cmWin=r=>{const k=CQ/S.sky.cloudSize;return [(r.x-CQ0[0])/k,(r.z-CQ0[1])/k,r.e/k]};   // a noise window in metres, at the current Size
 // The noise window is kept in the noise's own units, so every slider except a large Size change reuses it: cover, softness,
 // thickness, darkness and the sun only redo pass 1, in the same frame, and shadows follow a drag without lag or flicker.
 function warmUp(P,fb){gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.viewport(0,0,1,1);gl.enable(gl.SCISSOR_TEST);gl.scissor(0,0,1,1);gl.useProgram(P.prog);
@@ -2111,10 +2304,12 @@ function updateCloudMap(){
   if(!P_CMAP[2].used||!P_CMAP[1].used){   /* the first draw of each pass gets a frame of its own (one pixel) */
     if(booting||!P_CMAP.every(ok))return;const i=P_CMAP[2].used?1:2;if(can(P_CMAP[i]))warmUp(P_CMAP[i],i===2?cmRay.f:cmFb);return}
   if(!can(P_CMAP[0]))return;
-  if(S.render.cloudShadows===false||S.sky.cloudCover<=.01||derived().dir[1]<=0){cm.ok=false;return}
-  const K=S.sky,k=CQ/K.cloudSize,cs=cloudSlant(),cam=rj?rj.cam:S.cam;
+  /* v18: volumetric clouds read the coverage window too, so it is kept without shadows and without sun as well */
+  const shade=S.render.cloudShadows!==false&&derived().dir[1]>0;if(!shade)cm.ok=false;
+  if(S.sky.cloudCover<=.01||!(shade||S.sky.cloudVol)){cm.ok=false;return}
+  const K=S.sky,k=CQ/K.cloudSize,cs=shade?cloudSlant():[0,0],cam=rj?rj.cam:S.cam;
   const want=[cam.pos[0]+cs[0]*K.cloudHeight,cam.pos[2]+cs[1]*K.cloudHeight];   // where the camera's own sun ray meets the clouds
-  const win=r=>[(r.x-CQ0[0])/k,(r.z-CQ0[1])/k,r.e/k];
+  const win=cmWin;
   const bad=r=>{if(!r)return true;const w=win(r);return Math.max(Math.abs(w[0]-want[0]),Math.abs(w[1]-want[1]))>CE*.08||w[2]<CE*.8||w[2]>CE*1.25};
   if(!cm.job&&bad(cm.raw)){const e=CE*k,g=e/CN*8;cm.job={x:Math.round((want[0]*k+CQ0[0])/g)*g,z:Math.round((want[1]*k+CQ0[1])/g)*g,e,n:0}}   // snapped to whole texels: a new window repeats the old values
   let fresh=false;
@@ -2123,9 +2318,10 @@ function updateCloudMap(){
     gl.uniform4f(U(P_CMAP[0],'uBakeDst'),w[0],w[1],w[2],0);gl.enable(gl.SCISSOR_TEST);
     for(;n>0;n--){gl.scissor(0,J.n*CN/CM_PARTS,CN,CN/CM_PARTS);gl.drawArrays(gl.TRIANGLES,0,3);J.n++}
     gl.disable(gl.SCISSOR_TEST);
-    if(J.n>=CM_PARTS){cm.raw=J;cm.job=null;cm.cur=1-cm.cur;fresh=true}}
+    if(J.n>=CM_PARTS){cm.raw=J;cm.job=null;cm.cur=1-cm.cur;fresh=true;if(K.cloudVol)markDirty()}}
+  if(!shade)return;
   const d=derived();
-  const key=[K.cloudCover,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudSize,K.cloudHeight,d.size,Math.max(d.dir[1],.08).toFixed(5),K.cloudVol?K.cloudThick+'|'+d.dir[0].toFixed(5)+'|'+d.dir[2].toFixed(5):''].join('|');
+  const key=[K.cloudCover,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudSize,K.cloudHeight,d.size,Math.max(d.dir[1],.08).toFixed(5),K.cloudVol?cn.done+'|'+K.cloudThick+'|'+d.dir[0].toFixed(5)+'|'+d.dir[2].toFixed(5):''].join('|');
   let redo=fresh||!cm.ok||key!==cm.key;
   if(redo){cm.key=key;const w=cm.L=win(cm.raw);
     gl.bindFramebuffer(gl.FRAMEBUFFER,cmFb);gl.viewport(0,0,CN,CN);gl.useProgram(P_CMAP[1].prog);setUniforms(P_CMAP[1],{res:[CN,CN],noBake:true,cmRaw:cmRaw[cm.cur],frame:frameNo++});
@@ -2137,6 +2333,26 @@ function updateCloudMap(){
   if(K.shafts>0&&(redo||rk!==cm.rayKey)){cm.rayKey=rk;
     gl.bindFramebuffer(gl.FRAMEBUFFER,cmRay.f);gl.viewport(0,0,cmRay.w,cmRay.h);gl.useProgram(P_CMAP[2].prog);setUniforms(P_CMAP[2],{res:[cmRay.w,cmRay.h],cmBake:true,frame:frameNo++});
     gl.uniform4f(U(P_CMAP[2],'uBakeDst'),o[0],o[1],0,2);gl.drawArrays(gl.TRIANGLES,0,3)}
+}
+/* ---------------- v18 cloud noise upkeep ---------------- */
+// Built once. A budget per frame: a 128^2 slice costs 4 units, a 64^2 one 1 (about the ratio of their pixels). The mip chain of
+// each volume is made after its last slice and ends the frame's share.
+const cloudReady=()=>cn.done||off(P_CNOISE[0]);
+function updateCloudNoise(now){
+  const P=P_CNOISE[0];if(cn.done||!can(P))return;
+  let n=now>=1e9?1e9:booting?24:gpuT.iv>28?4:8;
+  if(!cn.fb)cn.fb=gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER,cn.fb);gl.useProgram(P.prog);
+  while(n>0&&!cn.done){const V=CNV[cn.k];
+    gl.framebufferTextureLayer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,V.t,0,cn.z);gl.viewport(0,0,V.N,V.N);
+    gl.uniform1i(U(P,'uK'),cn.k);gl.uniform1i(U(P,'uZ'),cn.z);gl.drawArrays(gl.TRIANGLES,0,3);n-=cn.k?1:4;
+    if(++cn.z>=V.N){
+      /* detach before the mip chain reads the volume */
+      gl.framebufferTextureLayer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,null,0,0);
+      gl.activeTexture(gl.TEXTURE8+cn.k);gl.bindTexture(gl.TEXTURE_3D,V.t);gl.generateMipmap(gl.TEXTURE_3D);gl.activeTexture(gl.TEXTURE0);
+      cn.z=0;if(++cn.k>=CNV.length)cn.done=true;else if(now<1e9)n=0}}
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  if(cn.done){gl.deleteFramebuffer(cn.fb);cn.fb=null;if(S.sky.cloudVol&&S.sky.cloudCover>.01)markDirty()}
 }
 /* ---------------- v17 bounce light upkeep ---------------- */
 // Small tasks, one per frame while the view moves (more when it is still): sunlit ground of each layer, then the gather in
@@ -2159,7 +2375,7 @@ function giFade(k,a){gl.bindFramebuffer(gl.FRAMEBUFFER,giFb);for(let i=0;i<3;i++
   const moved=giCurL[k*4]!==giNewL[k*4]||giCurL[k*4+1]!==giNewL[k*4+1]||!gi.ok;
   if(a<1&&!moved){gl.enable(gl.BLEND);gl.blendColor(0,0,0,a);gl.blendFunc(gl.CONSTANT_ALPHA,gl.ONE_MINUS_CONSTANT_ALPHA)}
   gl.drawArrays(gl.TRIANGLES,0,3);gl.disable(gl.BLEND);gl.activeTexture(gl.TEXTURE0);giCurL.set(giNewL.subarray(k*4,k*4+4),k*4)}
-function giKey(){const T=S.terrain,K=S.sky;return [bakeKey,bakeGen,gi.hm,derived().dir.map(v=>v.toFixed(3)),T.low,T.rock,T.rock2,T.snow,T.snowLine,T.grass,JSON.stringify(S.water),S.render.cloudShadows!==false?[K.cloudCover,K.cloudSize,K.cloudHeight,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudThick,cm.ok]:0].join('|')}
+function giKey(){const T=S.terrain,K=S.sky;return [bakeKey,bakeGen,gi.hm,derived().dir.map(v=>v.toFixed(3)),T.low,T.rock,T.rock2,T.snow,T.snowLine,T.grass,JSON.stringify(S.water),S.render.cloudShadows!==false?[K.cloudCover,K.cloudSize,K.cloudHeight,K.cloudSoft,K.cloudDark,K.cloudVol,K.cloudThick,cm.ok,K.cloudVol&&cn.done]:0].join('|')}
 const giOff=()=>off(P_BAKE)||off(P_GIR)||off(P_GIG)||off(P_GIF)||S.render.bounce===false||S.render.bake===false;
 const giReady=()=>giOff()||(gi.ok&&gi.w>=1&&!gi.tasks.length&&gi.any<0&&gi.key===giKey());
 function updateGi(now,moving){
@@ -2378,9 +2594,9 @@ function gpuPoll(){if(!extT)return;const disj=gl.getParameter(extT.GPU_DISJOINT_
 let spf=1,spfCeil=16,liveCeil=1,liveR=false;   // refining samples per frame (when one strip is the whole picture); fallback ceilings
 function refStrips(){const c=gpuT.ok&&gpuT.ref?gpuT.ref*refineScale*refineScale:estFullMs*refineScale*refineScale;return clamp(Math.ceil(c/STRIP_BUDGET),1,32)}
 // a map that is about to appear would start the picture over: let it in first
-const arriving=()=>P_CMAP.some(P=>ok(P)&&!P.used)&&!P_CMAP.some(off)||!giOff()&&(ok(P_GIR)&&!P_GIR.used&&ok(P_GIG)&&ok(P_GIF)||gi.tasks.length>0&&!gi.ok);
+const arriving=()=>S.sky.cloudVol&&S.sky.cloudCover>.01&&!cloudReady()&&boot.pic||P_CMAP.some(P=>ok(P)&&!P.used)&&!P_CMAP.some(off)||!giOff()&&(ok(P_GIR)&&!P_GIR.used&&ok(P_GIG)&&ok(P_GIF)||gi.tasks.length>0&&!gi.ok);
 function refineOK(){const P=sceneProg(1,bakeOn());if(P.st===0)build(P);return can(P)}
-const thumbReady=()=>{if(P_SCENE.st===0)build(P_SCENE);return can(P_SCENE)};
+const thumbReady=()=>{if(P_SCENE.st===0)build(P_SCENE);return cloudReady()&&can(P_SCENE)};
 // once the picture is finished and nothing is being touched: build what may be needed later, one program at a time, and give
 // each a one-pixel first draw, so opening the Terrain lab or dragging one of its sliders doesn't stall on it
 let warmT=null;
@@ -2390,8 +2606,8 @@ function frame(now){
   requestAnimationFrame(frame);markGpu();
   frameK++;pollPrograms();pollPick();gpuPoll();
   const dt=Math.min(.1,(now-lastT)/1000);lastT=now;
-  if(rj){updateBake(now);updateShadow(now);updateCloudMap();updateGi(now,true);updateRender(now,dt);updateRing(false);return}   // v11: a high-res render owns the GPU until it is done
-  updateFly(dt);updateCamAnim(now);updateBrush(dt);updateErosion(now,dt);updateBake(now);updateShadow(now);updateCloudMap();
+  if(rj){updateBake(now);updateShadow(now);updateCloudNoise(now);updateCloudMap();updateGi(now,true);updateRender(now,dt);updateRing(false);return}   // v11: a high-res render owns the GPU until it is done
+  updateFly(dt);updateCamAnim(now);updateBrush(dt);updateErosion(now,dt);updateBake(now);updateShadow(now);updateCloudNoise(now);updateCloudMap();
   const moving=interacting||now-lastChange<150||flying();updateGi(now,moving);
   if(ok(P_PICK)&&!P_PICK.used&&!booting&&boot.main()&&sceneProg(1,bakeOn()).used&&can(P_PICK))warmUp(P_PICK,pickT.f);
   const hide=exportPending;
@@ -2771,7 +2987,7 @@ function saveNow(){try{localStorage.setItem('mesa.scene',JSON.stringify({...S,ui
   if(hmapVersion!==hmapSavedVersion){localStorage.setItem('mesa.hmap',hmapMax>0||hmap.some(v=>v!==0)?f32ToB64(hmap):'');hmapSavedVersion=hmapVersion}}catch(e){}}
 function scheduleSave(withH){if(withH)hmapVersion++;clearTimeout(saveTimer);saveTimer=setTimeout(saveNow,800)}
 function loadSaved(){try{const s=localStorage.getItem('mesa.scene');if(!s)return false;const o=JSON.parse(s);if(o.v!==1)return false;const d=defaultState();
-  S={...d,...o,sun:{...d.sun,...o.sun},sky:{...d.sky,...o.sky},terrain:{...d.terrain,...o.terrain},water:{...d.water,...o.water},cam:{...d.cam,...o.cam},render:{...d.render,...o.render},brush:{...d.brush,...o.brush,mode:'off'},dots:{...d.dots,...o.dots}};
+  S={...d,...o,sun:{...d.sun,...o.sun},sky:{...d.sky,cirrus:0,cloudVol:false,...o.sky},terrain:{...d.terrain,...o.terrain},water:{...d.water,...o.water},cam:{...d.cam,...o.cam},render:{...d.render,...o.render},brush:{...d.brush,...o.brush,mode:'off'},dots:{...d.dots,...o.dots}};
   uidN=o.uidN||100;const h=localStorage.getItem('mesa.hmap');if(h){const a=b64ToF32(h);if(a.length===HM*HM){hmap=a;uploadHmap()}}return true}catch(e){return false}}
 
 /* ---------------- UI helpers ---------------- */
@@ -2823,7 +3039,7 @@ function presetGrid(list,apply,keyPrefix){
   });
   return g;
 }
-const applySky=p=>{S.sun={...S.sun,...p.sun};S.sky={...S.sky,...p.sky}};
+const applySky=p=>{S.sun={...S.sun,...p.sun};S.sky={...S.sky,cirrus:0,...p.sky}};
 const applyTerrain=p=>{S.terrain={...S.terrain,...p.t};S.water={...S.water,...p.w}};
 
 function buildSky(b){
@@ -2840,6 +3056,7 @@ function buildSky(b){
     slider('Size',()=>S.sky.cloudSize,v=>S.sky.cloudSize=v,.3,4,.05),
     slider('Softness',()=>S.sky.cloudSoft,v=>S.sky.cloudSoft=v,0,1,.01),
     S.sky.cloudVol?slider('Thickness',()=>S.sky.cloudThick,v=>S.sky.cloudThick=v,100,2000,10,v=>Math.round(v)+' m'):null,
+    slider('High cirrus',()=>S.sky.cirrus,v=>S.sky.cirrus=v,0,1,.01),
     more(slider('Altitude',()=>S.sky.cloudHeight,v=>S.sky.cloudHeight=v,200,4000,10),slider('Darkness',()=>S.sky.cloudDark,v=>S.sky.cloudDark=v,0,1,.01))));
   b.append(section('Atmosphere',
     slider('Fog',()=>S.sky.fogDensity,v=>S.sky.fogDensity=v,0,6,.01),
@@ -3149,7 +3366,7 @@ function buildHelp(b){
 function randomSky(){const base=pickOne(SKY_PRESETS);applySky(base);const h=rand(190,240);
   S.sun.az=rand(0,360);S.sun.el=pickOne([rand(1,10),rand(8,40),rand(30,70)]);
   if(Math.random()<.35){S.sky.zenith=hsl(rand(200,290),rand(40,70),rand(18,40));S.sky.horizon=hsl(pickOne([rand(10,45),rand(300,350),h]),rand(40,85),rand(60,80));}
-  S.sky.cloudCover=rand(0,.8);S.sky.cloudSize=rand(.5,2.5);S.sky.cloudSoft=rand(0,.7);S.sky.fogDensity=Math.random()<.5?rand(0,.6):rand(.6,3);S.sky.fogHeight=rand(15,120);S.sky.haze=rand(.3,2.5);
+  S.sky.cloudCover=rand(0,.8);S.sky.cloudSize=rand(.5,2.5);S.sky.cloudSoft=rand(0,.7);S.sky.fogDensity=Math.random()<.5?rand(0,.6):rand(.6,3);S.sky.fogHeight=rand(15,120);S.sky.haze=rand(.3,2.5);S.sky.cirrus=Math.random()<.35?0:rand(.15,.8);
   changed();commit();if(lab==='sky')openLab('sky',true);toast('New sky — Undo if you liked the old one')}
 function randomTerrain(){const base=pickOne(TERRAIN_PRESETS);applyTerrain(base);const T=S.terrain;T.seed=[rand(0,20),rand(0,20)];T.height*=rand(.7,1.3);T.size*=rand(.75,1.3);T.erode=clamp(T.erode+rand(-.3,.3),0,3);
   if(T.gully>0)T.gully=clamp(T.gully+rand(-.25,.3),0,1.5);
@@ -3169,7 +3386,7 @@ function saveDot(kind,i){
   S.dots[kind][i]=entry;buildDots();scheduleSave();toast(kind==='cams'?'View saved':'Mood saved');
   thumbQueue.unshift(()=>{entry.img=renderThumb(56,56,()=>({fn:()=>{}}),2);buildDots();scheduleSave()});
 }
-function recallDot(kind,i){const v=S.dots[kind][i];if(kind==='cams')animateCamTo({...S.cam,...v.cam});else{S.sun={...S.sun,...v.sun};S.sky={...S.sky,...v.sky};changed();commit();if(lab==='sky')openLab('sky',true)}}
+function recallDot(kind,i){const v=S.dots[kind][i];if(kind==='cams')animateCamTo({...S.cam,...v.cam});else{S.sun={...S.sun,...v.sun};S.sky={...S.sky,cirrus:0,cloudVol:false,...v.sky};changed();commit();if(lab==='sky')openLab('sky',true)}}
 
 /* ---------------- gizmo, ring ---------------- */
 function updateGizmo(){const g=$('#gizmo');const o=selected();
@@ -3289,7 +3506,7 @@ function finishTile(x0,y0){const P=P_POST,J=rj;
 function updateRender(now,dt){
   const J=rj;if(J.state==='encode')return;
   if(J.state==='wait'){   // let the terrain cache and the shadow map settle first, so tiles match the viewport
-    const ready=(!bakeWanted()||bakeOK)&&shadowReady()&&(!cm.job||P_CMAP.some(off))&&giReady()&&boot.main();
+    const ready=(!bakeWanted()||bakeOK)&&shadowReady()&&(!cm.job||P_CMAP.some(off))&&giReady()&&(cloudReady()||!S.sky.cloudVol)&&boot.main();
     if(!ready&&now-J.tw<8000)return;J.state='run';J.t0=now}
   // pacing: a fence after each batch of samples. No new work goes out until the GPU has finished the last batch,
   // so it never runs ahead of the page (that is what made long stalls), and the batch size follows how long the
@@ -3384,7 +3601,7 @@ async function copyScene(){const data=JSON.stringify({mesa:1,scene:{...S,uidN},h
   try{await navigator.clipboard.writeText(data);toast('Scene copied — paste it into a .json file to keep it')}catch(e){const ta=el('textarea',{readonly:''});ta.value=data;openModal(el('p',{text:'Copy this scene text:'}),ta,el('div',{class:'btnrow'},el('button',{class:'btn',text:'Close',onclick:closeModal})));ta.select()}}
 const fileIn=el('input',{type:'file',accept:'.json,application/json,text/plain',style:'display:none'});document.body.append(fileIn);
 fileIn.addEventListener('change',async()=>{const f=fileIn.files[0];if(!f)return;try{const o=JSON.parse(await f.text());if(!o.scene)throw 0;pendingHmap=hmap.slice();
-  const d=defaultState();S={...d,...o.scene,sun:{...d.sun,...o.scene.sun},water:{...d.water,...o.scene.water},cam:{...d.cam,...o.scene.cam},erode:{...d.erode,...o.scene.erode},sky:{...d.sky,...o.scene.sky},terrain:{...d.terrain,...o.scene.terrain},render:{...d.render,...o.scene.render},brush:{...d.brush},dots:{...d.dots,...o.scene.dots}};uidN=o.scene.uidN||200;hmap=o.hmap?b64ToF32(o.hmap):new Float32Array(HM*HM);uploadHmap();repack();markDirty();commit();buildDots();if(lab)openLab(lab);toast('Scene opened')}catch(e){toast("That file isn't a Mesa scene")}fileIn.value=''});
+  const d=defaultState();S={...d,...o.scene,sun:{...d.sun,...o.scene.sun},water:{...d.water,...o.scene.water},cam:{...d.cam,...o.scene.cam},erode:{...d.erode,...o.scene.erode},sky:{...d.sky,cirrus:0,cloudVol:false,...o.scene.sky},terrain:{...d.terrain,...o.scene.terrain},render:{...d.render,...o.scene.render},brush:{...d.brush},dots:{...d.dots,...o.scene.dots}};uidN=o.scene.uidN||200;hmap=o.hmap?b64ToF32(o.hmap):new Float32Array(HM*HM);uploadHmap();repack();markDirty();commit();buildDots();if(lab)openLab(lab);toast('Scene opened')}catch(e){toast("That file isn't a Mesa scene")}fileIn.value=''});
 function newScene(){pendingHmap=hmap.slice();const dots=S.dots,render=S.render;S=defaultState();S.dots=dots;S.render=render;hmap=new Float32Array(HM*HM);uploadHmap();seedScene();repack();markDirty();commit();if(lab)openLab(lab);toast('Fresh world')}
 
 /* ---------------- create palette ---------------- */
