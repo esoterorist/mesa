@@ -51,7 +51,7 @@ void main(){`);
     if(s===a||!s.includes('SKYTEST'))throw new Error('sky bench: the hooks in index.html moved');return s}});
   await p.run(`(window.__sky=[prog('sky test live',[sceneSrc('LIVE LITE SKYTEST')],{vital:true}),prog('sky test',[sceneSrc('REFINE LITE SKYTEST')],{vital:true})],window.__skyErr='',0)`);
   p.build=()=>p.run(`(()=>{const t=performance.now();for(const P of [...__sky,...P_CMAP,P_DISP,...(typeof P_CNOISE!=='undefined'?[P_CNOISE].flat():[])]){if(!need(P))return P.what+' failed';P.used=true}booting=false;__skyOn=true;return Math.round(performance.now()-t)})()`);
-  const r=await p.build();if(typeof r==='string')throw new Error(r+' '+p.errs.join(' '));p.compileMs=r;
+  const r=await p.build();if(typeof r==='string')throw new Error(r+' '+p.errs.join(' '));p.compileMs=r;p.sky=true;
   /* cloud maps only: run their upkeep by hand until nothing changes */
   p.maps=()=>p.run(`{if(typeof updateCloudNoise==='function')for(let i=0;i<400&&!cloudReady();i++)updateCloudNoise(1e9);for(let i=0;i<40;i++){updateCloudMap();if(!cm.job&&(cm.ok||S.render.cloudShadows===false||S.sky.cloudCover<=.01||derived().dir[1]<=0))break}0}`);
   await p.maps();return p}

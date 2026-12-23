@@ -17,7 +17,7 @@ export const CLOUDS={
  night:"S.sky.cloudVol=true;S.sky.cloudCover=.45;S.sky.cloudThick=600;S.sky.zenith='#03060f';S.sky.horizon='#13203a';S.sky.stars=1;S.sun.el=-20;S.sun.az=30;cam(0,60,260,0,.3,60)",
  shadows:"S.sky.cloudVol=true;S.sky.cloudCover=.55;S.sky.fogDensity=.1;S.sun.el=42;cam(0,420,700,0,-.42)",
 };
-if(process.argv[1].endsWith('cloudlab.mjs')){
+if(process.argv[1]?.endsWith('cloudlab.mjs')){
   const [,,file,out='/tmp/clouds',which='all',spp='12',mode='both',wh='480x300',sky='']=process.argv;fs.mkdirSync(out,{recursive:true});const [w,h]=wh.split('x').map(Number);
   const names=which==='all'?Object.keys(CLOUDS):which.split(','),p=await (sky==='sky'?openSky:open)(file,{w,h}),cells=[];
   for(const n of names){p.errs.length=0;const r={scene:n};
