@@ -1401,7 +1401,8 @@ vec4 pattern(int k,vec3 x,float fp,vec3 N,out float U){
   if(k<8){   /* cells, cracks, spots: the two nearest of the points scattered one to a cube (Worley 1996). The way to the wall between them is plain geometry */
     if(k==6)x+=0.16*vec3(a.x,a.y*0.2,a.z*0.2);
     vec3 i=floor(x),f=x-i,r1=vec3(9),r2=vec3(9),id=vec3(0);float d1=99.,d2=99.;
-    for(int j=ZERO;j<27;j++){vec3 o=vec3(j%3,(j/3)%3,j/9)-1.,r=o+0.5+0.43*hash33(i+o+17.)-f;float d=dot(r,r);
+    for(int j=ZERO;j<27;j++){int J=j<14?13-j:j;vec3 o=vec3(J%3,(J/3)%3,J/9)-1.,ga=max(abs(o+0.5-f)-0.43,0.);if(dot(ga,ga)>d2)continue;   /* nearest cube first; skip those too far away to matter */
+      vec3 r=o+0.5+0.43*hash33(i+o+17.)-f;float d=dot(r,r);
       if(d<d1){d2=d1;r2=r1;d1=d;r1=r;id=i+o;}else if(d<d2){d2=d;r2=r;}}
     float h=hash3(id+0.5);
     if(k==7){float l=sqrt(d1),z=1./(0.55+0.4*h);U=fract(h*7.3);return vec4(max(1.-l*z,0.),l*z<1.?r1*z/max(l,1e-3):vec3(0));}
@@ -1409,7 +1410,7 @@ vec4 pattern(int k,vec3 x,float fp,vec3 N,out float U){
     if(k==5){U=mix(0.5,h,smoothstep(0.,1.,d/max(2.*fp,1e-4)));return vec4(s,g);}
     U=1.;return vec4(1.-s,-g);}
   if(k==8){   /* tiles: how far to the nearest joint, measured along the surface */
-    x-=N*0.03;vec3 b=floor(x),f=x-b-0.5,w=1./sqrt(max(1.-N*N,1e-3)),e=(0.5-abs(f))*w;float s=min(e.x,min(e.y,e.z)),c=mod(b.x+b.y+b.z,2.);
+    N=normalize(N);x-=N*0.03;vec3 b=floor(x),f=x-b-0.5,w=1./sqrt(max(1.-N*N,1e-3)),e=(0.5-abs(f))*w;float s=min(e.x,min(e.y,e.z)),c=mod(b.x+b.y+b.z,2.);
     U=mix(0.5,c,smoothstep(0.,0.75*fp+1e-4,s));vec3 g=e.x<=s?vec3(-sign(f.x)*w.x,0,0):e.y<=s?vec3(0,-sign(f.y)*w.y,0):vec3(0,0,-sign(f.z)*w.z);
     return s<0.25?vec4(4.*s,4.*g):vec4(1,0,0,0);}
   float p=6.28318*(x.y+a.x*1.4);return vec4(0.5+0.5*sin(p),3.14159*cos(p)*(vec3(0,1,0)+1.4*a.yzw));}
@@ -1417,11 +1418,14 @@ vec4 pattern(int k,vec3 x,float fp,vec3 N,out float U){
 void customMat(int i,int row,vec3 p,float fp,inout vec3 n,inout Mat m){
   vec4 B1=texelFetch(uMatT,ivec2(1,row),0);int nl=int(B1.z+0.5);vec3 G=vec3(0),vs=vec3(0),pp=p-uObjA[i].xyz;float hy=pp.y*B1.w,fill=0.,lost=0.;if(!HQ)fp*=1.5;
   for(int k=ZERO;k<nl;k++){int c=2+9*k;
-    vec4 r0=texelFetch(uMatT,ivec2(c,row),0),r1=texelFetch(uMatT,ivec2(c+1,row),0),r2=texelFetch(uMatT,ivec2(c+2,row),0),P=texelFetch(uMatT,ivec2(c+3,row),0),
-      A=texelFetch(uMatT,ivec2(c+4,row),0),B=texelFetch(uMatT,ivec2(c+5,row),0),D=texelFetch(uMatT,ivec2(c+6,row),0),E=texelFetch(uMatT,ivec2(c+7,row),0),F=texelFetch(uMatT,ivec2(c+8,row),0);
-    vec3 x=vec3(dot(r0.xyz,pp),dot(r1.xyz,pp),dot(r2.xyz,pp))+vec3(r0.w,r1.w,r2.w),N=normalize(vec3(dot(r0.xyz,gN0),dot(r1.xyz,gN0),dot(r2.xyz,gN0)));
+    /* only what the pattern needs is in hand while it is worked out; the rest is fetched after it, the matrix even twice. With everything loaded up front the
+       program ran out of registers, and that slowed down every pixel of the picture (Iris 645: 9 %), whether it had layers or not */
+    vec3 x,N;{vec4 r0=texelFetch(uMatT,ivec2(c,row),0),r1=texelFetch(uMatT,ivec2(c+1,row),0),r2=texelFetch(uMatT,ivec2(c+2,row),0);
+      x=vec3(dot(r0.xyz,pp),dot(r1.xyz,pp),dot(r2.xyz,pp))+vec3(r0.w,r1.w,r2.w);N=vec3(dot(r0.xyz,gN0),dot(r1.xyz,gN0),dot(r2.xyz,gN0));}
+    vec4 P=texelFetch(uMatT,ivec2(c+3,row),0);
     float fx=fp*P.y,U,near=1.-smoothstep(0.3,0.75,fx);vec4 q=vec4(0.5,0,0,0);U=0.5;
     if(near>0.)q=pattern(int(P.x+0.5),x,fx,N,U);
+    c+=ZERO;vec4 E=texelFetch(uMatT,ivec2(c+7,row),0),F=texelFetch(uMatT,ivec2(c+8,row),0),D=texelFetch(uMatT,ivec2(c+6,row),0);
     /* what of it shows: everything above the threshold, with an edge as soft as asked for, but never sharper than a pixel */
     float w=max(P.w,0.7*fx*length(q.yzw)),z=clamp((q.x-P.z+w)/(2.*w),0.,1.),v=z*z*(3.-2.*z),dv=3.*z*(1.-z)/max(w,0.07);
     if(U<0.)U=clamp((q.x-P.z+w)/max(1.-P.z+w,0.05),0.,1.);
@@ -1431,14 +1435,14 @@ void customMat(int i,int row,vec3 p,float fp,inout vec3 n,inout Mat m){
     lim*=smoothstep(E.z-0.1,E.z+0.1,hy+0.3*fray)*(1.-smoothstep(E.w-0.1,E.w+0.1,hy+0.3*fray));
     int ms=int(abs(F.y)+0.5);if(ms>0){float o=ms==1?vs.x:ms==2?vs.y:vs.z;lim*=F.y>0.?o:1.-o;}
     v*=lim;if(k==0)vs.x=v;else if(k==1)vs.y=v;else vs.z=v;v*=D.w;if(v<=0.002)continue;
-    vec3 col=mix(A.rgb,B.rgb,U);float ac=v*A.w,sh=B.w,rt=sh>0.?mix(0.6,0.03,sh*(2.-sh)):mix(0.6,1.,-sh);int bl=int(F.x+0.5);bool paint=bl==0&&A.w>0.;
+    vec4 A=texelFetch(uMatT,ivec2(c+4,row),0),B=texelFetch(uMatT,ivec2(c+5,row),0);vec3 col=mix(A.rgb,B.rgb,U);float ac=v*A.w,sh=B.w,rt=sh>0.?mix(0.6,0.03,sh*(2.-sh)):mix(0.6,1.,-sh);int bl=int(F.x+0.5);bool paint=bl==0&&A.w>0.;
     /* mix lays a new skin over what is there: its shine, metal and relief go with the colour. Multiply and add only stain it */
     if(paint){m.alb=mix(m.alb,col,ac);m.f0=mix(m.f0,mix(vec3(0.04),col,D.y),ac);m.metal=mix(m.metal,D.y,ac);m.rough=mix(m.rough,rt,ac);m.emit*=1.-ac;gCav=mix(gCav,1.,ac*0.7);fill=max(fill,ac);}
     else{vec3 t=bl==1?mix(vec3(1),col,ac):vec3(1);m.alb*=t;m.f0*=mix(vec3(1),t,m.metal);
       if(bl==2){m.alb=min(m.alb+col*ac,vec3(0.95));m.f0=min(m.f0+col*(ac*m.metal),vec3(0.97));}
       m.rough=mix(m.rough,rt,v*abs(sh));float me=v*D.y;m.f0=mix(m.f0,m.alb,me*(1.-m.metal));m.metal=mix(m.metal,1.,me);}
     m.emit+=col*(D.z*v);
-    float bu=D.x*lim*D.w;G+=(r0.xyz*g.x+r1.xyz*g.y+r2.xyz*g.z)*bu;lost+=bu*bu*P.y*P.y*(1.-near);gCav*=1.-0.55*clamp(-bu*P.y*2.5,0.,1.)*v;}
+    float bu=D.x*lim*D.w;if(bu!=0.)G+=(texelFetch(uMatT,ivec2(c,row),0).xyz*g.x+texelFetch(uMatT,ivec2(c+1,row),0).xyz*g.y+texelFetch(uMatT,ivec2(c+2,row),0).xyz*g.z)*bu;lost+=bu*bu*P.y*P.y*(1.-near);gCav*=1.-0.55*clamp(-bu*P.y*2.5,0.,1.)*v;}
   if(fill>0.5&&m.kind>6)m.kind=4;else if(m.kind==7)m.metal=1.;   /* under a coat of paint glass, ice and leaves are no longer see-through */
   n=normalize(mix(n,gN0,fill*0.6));if(dot(G,G)>0.)bump(n,G);
   m.rough=clamp(sqrt(m.rough*m.rough+min(lost*0.5,0.12)),0.012,1.);}
