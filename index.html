@@ -76,6 +76,25 @@ input[type=color]::-webkit-color-swatch{border:0;border-radius:5px}
 .swb:hover{background:#ffffff0d;color:var(--ink)}
 .swb i{width:46px;height:46px;border-radius:50%;display:block;border:2px solid transparent;box-shadow:0 2px 8px #0006}
 .swb.on{color:var(--ink)}.swb.on i{border-color:var(--acc)}
+/* v22 materials lab */
+.nolbl>span{display:none}
+.swb i.pic{background-size:cover!important;box-shadow:none}
+.minis{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;margin:2px 0 8px}.minis.p5{grid-template-columns:repeat(5,minmax(0,1fr))}
+.minis button{aspect-ratio:1;border-radius:50%;border:2px solid transparent;padding:0;background:#ffffff14 center/cover no-repeat}
+.minis button:hover{border-color:#ffffff60}.minis button.on{border-color:var(--acc)}
+.minis.p5 button{aspect-ratio:auto;border:0;border-radius:9px;background:none;padding:4px 0;font-size:11px;color:var(--dim);display:flex;flex-direction:column;align-items:center;gap:3px}
+.minis.p5 button i{width:38px;height:38px;border-radius:50%;border:2px solid transparent;background:#ffffff14 center/cover no-repeat}
+.minis.p5 button:hover{color:var(--ink)}.minis.p5 button.on{color:var(--ink)}.minis.p5 button.on i{border-color:var(--acc)}
+.lay{border-radius:11px;background:#ffffff0c;margin-top:6px}
+.lay.open{background:#ffffff14}
+.layh{display:flex;align-items:center;gap:2px;padding-right:4px}
+.layh .nm{flex:1;display:flex;align-items:center;gap:10px;height:44px;padding:0 6px;text-align:left;font-size:13px;overflow:hidden;white-space:nowrap}
+.layh .nm i{width:32px;height:32px;flex:none;border-radius:50%;background:#ffffff14 center/cover no-repeat}
+.layh .nm small{color:var(--dim);font-size:11.5px;overflow:hidden;text-overflow:ellipsis}
+.layh .ib{width:30px;height:30px}.layh .ib svg{width:17px;height:17px}
+.layb{padding:4px 10px 10px}
+.two{display:grid;grid-template-columns:96px 1fr 1fr;gap:8px;align-items:center;min-height:30px;font-size:13px}.two span{color:#cfd3d9}
+.namerow{display:flex;gap:6px;align-items:center;margin-bottom:4px}.namerow .num{flex:1;height:36px;font-size:14px}.namerow .ib{width:36px;height:36px}
 details{margin-top:6px}
 summary{cursor:pointer;color:var(--dim);font-size:12.5px;padding:6px 0;list-style:none}
 summary::before{content:'+ '}
@@ -242,6 +261,11 @@ body.noui #bar,body.noui #panel,body.noui #dots,body.noui #time,body.noui #ring,
       JCGT 2017; path regularisation idea, Kaplanyan & Dachsbacher (2013). The average-reflectance fit is our own.
   - Small relief (v20), own code: simplex noise with its analytic slope (Perlin 2001; layout after Gustavson, "Simplex noise demystified",
       2005), hash after Dave Hoskins, "Hash without Sine" (MIT); lost bump detail becomes roughness (Toksvig 2005; Olano & Baker 2010).
+  - Own materials (v22), own code. Solid textures: Perlin, "An Image Synthesizer" (SIGGRAPH 1985) and Peachey (1985), marble and wood after their
+      sine and ring recipes; ridges after Musgrave (Texturing & Modeling); cells, cracks and spots: Worley, "A Cellular Texture Basis Function"
+      (SIGGRAPH 1996), the way to the wall between two cells from plane geometry (the idea is explained in Inigo Quilez, "Voronoi borders"; copies of his
+      shader carry a non-commercial licence, so none of it is used). Fading to a measured average: his "Filtering procedural textures". Layering colour,
+      shine and metal together: as in common layered PBR practice; pattern set compared with MaterialX (Apache-2.0), no code copied.
   - Light through solids (v20), own code; idea: Barre-Brisebois & Bouchard, "Approximating Translucency" (GDC 2011).
   - Volumetric clouds: Henyey-Greenstein phase + energy-conserving scattering integration
       (Sébastien Hillaire, "Physically Based Sky, Atmosphere and Cloud Rendering in Frostbite", SIGGRAPH 2016).
@@ -384,10 +408,11 @@ uniform vec2 uTileOff;   // v11: pixel offset of this tile inside the full outpu
    caustics 0..1.5, fog banks 0..1). uObjE = per object (texture strength 0..2, gloss -1..1, light passing through 0..1, spare) */
 uniform float uTime;uniform vec4 uLook;uniform float uBed;   /* uBed: 1 = clear shallows (v20), 0 = the plain sandy bed of older scenes */
 uniform vec4 uObjE[16];
-/* v22 own materials (unit 11): one row per object, 2 texels for the base + 9 per layer, written by packMats(). uObjE.w = row + 1, 0 = a built-in material.
+/* v22 own materials: a uniform buffer (binding 1, 8 KB), 32 vec4 per object: 2 for the base + 9 per layer, written by packMat(). uObjE.w = row + 1, 0 = a built-in material.
    Only the CUSTOM programs read it (see custOf): the others draw such an object as its nearest built-in material */
 #ifdef CUSTOM
-uniform highp sampler2D uMatT;
+layout(std140) uniform UMat{vec4 uMatB[512];};
+#define MT(x) uMatB[row*32+(x)]
 #endif
 uniform vec3 uSub;       // v13 live checkerboard: (stride, phase x, phase y); stride 1 = every pixel
 #ifdef GIGATHER
@@ -1418,16 +1443,16 @@ vec4 pattern(int k,vec3 x,float fp,vec3 N,out float U){
   float p=6.28318*(x.y+a.x*1.4);return vec4(0.5+0.5*sin(p),3.14159*cos(p)*(vec3(0,1,0)+1.4*a.yzw));}
 /* the layers of object i's own material over its base, bottom to top. n comes in with the base's relief and leaves with that of the layers */
 void customMat(int i,int row,vec3 p,float fp,inout vec3 n,inout Mat m){
-  vec4 B1=texelFetch(uMatT,ivec2(1,row),0);int nl=int(B1.z+0.5);vec3 G=vec3(0),vs=vec3(0),pp=p-uObjA[i].xyz;float hy=pp.y*B1.w,fill=0.,lost=0.;if(!HQ)fp*=1.5;
+  vec4 B1=MT(1);int nl=int(B1.z+0.5);vec3 G=vec3(0),vs=vec3(0),pp=p-uObjA[i].xyz;float hy=pp.y*B1.w,fill=0.,lost=0.;if(!HQ)fp*=1.5;
   for(int k=ZERO;k<nl;k++){int c=2+9*k;
     /* only what the pattern needs is in hand while it is worked out; the rest is fetched after it, the matrix even twice. With everything loaded up front the
        program ran out of registers, and that slowed down every pixel of the picture (Iris 645: 9 %), whether it had layers or not */
-    vec3 x,N;{vec4 r0=texelFetch(uMatT,ivec2(c,row),0),r1=texelFetch(uMatT,ivec2(c+1,row),0),r2=texelFetch(uMatT,ivec2(c+2,row),0);
+    vec3 x,N;{vec4 r0=MT(c),r1=MT(c+1),r2=MT(c+2);
       x=vec3(dot(r0.xyz,pp),dot(r1.xyz,pp),dot(r2.xyz,pp))+vec3(r0.w,r1.w,r2.w);N=vec3(dot(r0.xyz,gN0),dot(r1.xyz,gN0),dot(r2.xyz,gN0));}
-    vec4 P=texelFetch(uMatT,ivec2(c+3,row),0);
+    vec4 P=MT(c+3);
     float fx=fp*P.y,U,near=1.-smoothstep(0.3,0.75,fx);vec4 q=vec4(0.5,0,0,0);U=0.5;
     if(near>0.)q=pattern(int(P.x+0.5),x,fx,N,U);
-    c+=ZERO;vec4 E=texelFetch(uMatT,ivec2(c+7,row),0),F=texelFetch(uMatT,ivec2(c+8,row),0),D=texelFetch(uMatT,ivec2(c+6,row),0);
+    c+=ZERO;vec4 E=MT(c+7),F=MT(c+8),D=MT(c+6);
     /* what of it shows: everything above the threshold, with an edge as soft as asked for, but never sharper than a pixel */
     float w=max(P.w,0.7*fx*length(q.yzw)),z=clamp((q.x-P.z+w)/(2.*w),0.,1.),v=z*z*(3.-2.*z),dv=3.*z*(1.-z)/max(w,0.07);
     if(U<0.)U=clamp((q.x-P.z+w)/max(1.-P.z+w,0.05),0.,1.);
@@ -1437,14 +1462,14 @@ void customMat(int i,int row,vec3 p,float fp,inout vec3 n,inout Mat m){
     lim*=smoothstep(E.z-0.1,E.z+0.1,hy+0.3*fray)*(1.-smoothstep(E.w-0.1,E.w+0.1,hy+0.3*fray));
     int ms=int(abs(F.y)+0.5);if(ms>0){float o=ms==1?vs.x:ms==2?vs.y:vs.z;lim*=F.y>0.?o:1.-o;}
     v*=lim;if(k==0)vs.x=v;else if(k==1)vs.y=v;else vs.z=v;v*=D.w;if(v<=0.002)continue;
-    vec4 A=texelFetch(uMatT,ivec2(c+4,row),0),B=texelFetch(uMatT,ivec2(c+5,row),0);vec3 col=mix(A.rgb,B.rgb,U);float ac=v*A.w,sh=B.w,rt=sh>0.?mix(0.6,0.03,sh*(2.-sh)):mix(0.6,1.,-sh);int bl=int(F.x+0.5);bool paint=bl==0&&A.w>0.;
+    vec4 A=MT(c+4),B=MT(c+5);vec3 col=mix(A.rgb,B.rgb,U);float ac=v*A.w,sh=B.w,rt=sh>0.?mix(0.6,0.03,sh*(2.-sh)):mix(0.6,1.,-sh);int bl=int(F.x+0.5);bool paint=bl==0&&A.w>0.;
     /* mix lays a new skin over what is there: its shine, metal and relief go with the colour. Multiply and add only stain it */
     if(paint){m.alb=mix(m.alb,col,ac);m.f0=mix(m.f0,mix(vec3(0.04),col,D.y),ac);m.metal=mix(m.metal,D.y,ac);m.rough=mix(m.rough,rt,ac);m.emit*=1.-ac;gCav=mix(gCav,1.,ac*0.7);fill=max(fill,ac);}
     else{vec3 t=bl==1?mix(vec3(1),col,ac):vec3(1);m.alb*=t;m.f0*=mix(vec3(1),t,m.metal);
       if(bl==2){m.alb=min(m.alb+col*ac,vec3(0.95));m.f0=min(m.f0+col*(ac*m.metal),vec3(0.97));}
       m.rough=mix(m.rough,rt,v*abs(sh));float me=v*D.y;m.f0=mix(m.f0,m.alb,me*(1.-m.metal));m.metal=mix(m.metal,1.,me);}
     m.emit+=col*(D.z*v);
-    float bu=D.x*lim*D.w;if(bu!=0.)G+=(texelFetch(uMatT,ivec2(c,row),0).xyz*g.x+texelFetch(uMatT,ivec2(c+1,row),0).xyz*g.y+texelFetch(uMatT,ivec2(c+2,row),0).xyz*g.z)*bu;lost+=bu*bu*P.y*P.y*(1.-near);gCav*=1.-0.55*clamp(-bu*P.y*2.5,0.,1.)*v;}
+    float bu=D.x*lim*D.w;if(bu!=0.)G+=(MT(c).xyz*g.x+MT(c+1).xyz*g.y+MT(c+2).xyz*g.z)*bu;lost+=bu*bu*P.y*P.y*(1.-near);gCav*=1.-0.55*clamp(-bu*P.y*2.5,0.,1.)*v;}
   if(fill>0.5&&m.kind>6)m.kind=4;else if(m.kind==7)m.metal=1.;   /* under a coat of paint glass, ice and leaves are no longer see-through */
   n=normalize(mix(n,gN0,fill*0.6));if(dot(G,G)>0.)bump(n,G);
   m.rough=clamp(sqrt(m.rough*m.rough+min(lost*0.5,0.12)),0.012,1.);}
@@ -1456,7 +1481,7 @@ Mat getMat(int id,vec3 p,inout vec3 n){
     landRelief(p,n,m);return m;}
   int i=id-1;vec4 C=uObjC[i];vec3 col=C.rgb;int mt=int(C.w+.5);
 #ifdef CUSTOM
-  int row=int(uObjE[i].w+0.5)-1;vec4 B0=vec4(0);if(row>=0){B0=texelFetch(uMatT,ivec2(0,row),0);col=B0.rgb;mt=B0.w<0.?14:int(B0.w+0.5);}
+  int row=int(uObjE[i].w+0.5)-1;vec4 B0=vec4(0);if(row>=0){B0=MT(0);col=B0.rgb;mt=B0.w<0.?14:int(B0.w+0.5);}
 #endif
   m.kind=mt;float sc=max(uObjB[i].x,1.);
   vec3 q=p-uObjA[i].xyz,R=uObjB[i].xyz;if(R.z<=0.)R.z=R.y;float tx=uObjE[i].x,cr=cos(uObjB[i].w),sr=sin(uObjB[i].w);mat2 ro=mat2(cr,sr,-sr,cr);q.xz=ro*q.xz;   /* q: in the object's own frame, so its grain moves with it */
@@ -1478,7 +1503,7 @@ Mat getMat(int id,vec3 p,inout vec3 n){
   float h=H*tx;
   /* 3. what each material makes of them */
 #ifdef CUSTOM
-  if(mt==14){vec4 b1=texelFetch(uMatT,ivec2(1,row),0);m.alb=col;m.rough=b1.x;m.metal=b1.y;m.f0=mix(vec3(0.04),col,b1.y);}else   /* a plain base: colour, shine, metal */
+  if(mt==14){vec4 b1=MT(1);m.alb=col;m.rough=b1.x;m.metal=b1.y;m.f0=mix(vec3(0.04),col,b1.y);}else   /* a plain base: colour, shine, metal */
 #endif
   if(mt==0){m.alb=col*(0.88+0.275*b.x)*(1.+0.36*h);m.rough=0.92-0.3*min(tx,1.)*smoothstep(0.,0.6,H);
     /* pits where the grain dips, and a few long cracks */
@@ -2051,6 +2076,10 @@ vec3 render(vec3 ro,vec3 rd,bool hq){
         float mu=clamp(dot(rd,uSunDir),0.,1.);float bk=clamp(0.6-0.6*dot(n,uSunDir),0.,1.)*uObjE[id-1].z*(0.4+0.6*gCav);
         col+=m.alb*vec3(1.1,1.05,0.4)*uSunCol*terrSun(p,n,id,th)*bk*(0.08+(0.12+0.55*(1.-nv))*mu*mu*mu);}
       if(prim){
+#ifdef CUSTOM
+        /* the glow of the selection keeps to the outline here, or it would gild every crack of a material that is being worked on */
+        if(uSel>=0&&id==uSel+1&&uObjE[id-1].w>0.5){float r=1.-clamp(dot(gN0,-rd),0.,1.);r*=r*r;col=mix(col,vec3(1.,0.72,0.3)*1.3,r*r*0.55);}else
+#endif
         if(uSel>=0&&id==uSel+1){float rim=pow(1.-clamp(dot(n,-rd),0.,1.),2.);col=mix(col,vec3(1.,0.72,0.3)*1.3,rim*0.6);}
         if(uBrush.w>0.5&&id==0){float r=length(p.xz-uBrush.xy);float w=0.0025*th+0.5;float ring=1.-smoothstep(0.,w,abs(r-uBrush.z));col=mix(col,vec3(1.6,1.3,0.9),ring*0.75);if(r<uBrush.z)col*=1.08;}
       }
@@ -2586,7 +2615,7 @@ function specSrc(d,f){let s=sceneSrc(d);const no=(re,v)=>{s=s.replace(re,v)},M=f
   zero(f.lights,'uLightCount','int');zero(f.water,'uWaterOn','int');zero(f.vol,'uCloudVol','int');zero(f.cirrus,'uCirrus','float');zero(f.stars,'uStars','float');zero(f.dof,'uAperture','float');
   if(!f.lights)no(/<uLightCount\b/g,'<0');if(!f.rim)no(/uLook\.y>0\./g,'false');if(!f.gully)no(/uGully\.x>0\./g,'false');
   return s}
-let P_SPEC=null,specF=null;const makeSpec=()=>{specF=specNow();P_SPEC=prog('renderer',[specSrc('REFINE BAKED'+(specF.cust?' CUSTOM':''),specF)]);P_ALL.push(P_SPEC);P_MAIN[0]=P_SPEC};
+let P_SPEC=null,specF=null;const makeSpec=()=>{specF=specNow();P_SPEC=prog('renderer',[specSrc('REFINE BAKED'+(specF.cust?' CUSTOM':''),specF)],{own:!!specF.cust});P_ALL.push(P_SPEC);P_MAIN[0]=P_SPEC};
 const specFits=()=>{if(!P_SPEC||!P_SPEC.prog||P_SPEC.st<0)return false;const f=specNow();return !(f.mats&~specF.mats)&&!(f.types&~specF.types)&&f.cust===specF.cust&&SPEC_BITS.every(k=>f[k]<=specF[k])};
 const isLite=i=>{if(i===1&&!LITE){LITE=true;toast('Running the lighter renderer on this graphics card (no reflections or light shafts)')}};
 const P_BAKE=prog('terrain cache',[sceneSrc('BAKE LITE')],noF),
@@ -2628,8 +2657,8 @@ const pickProg=(B,G,baked)=>baked&&!off(B)?B:G;let sceneProg=(q,baked)=>q?(baked
    a scene has such a material. Scenes without one never touch them, so they look and cost what they did. Until a twin is ready, or if it can't be built, the usual
    program draws the object as its nearest built-in material (o.mat). The dragged slider never gets here: layers are numbers in a texture, not code. */
 const TWINS=new Map([['live',P_LIVEB,'LIVE LITE BAKED'],['live',P_LIVE,'LIVE LITE'],['full',P_SCENEB,'REFINE BAKED'],['full',P_SCENE,'REFINE']].map(([n,P,d])=>
-  [P,prog('own materials ('+n+')',[sceneSrc(d+' CUSTOM'),...(n==='full'?[sceneSrc('REFINE LITE'+(d.includes('BAKED')?' BAKED':'')+' CUSTOM')]:[])],{off:P.st<0,onUse:()=>{markDirty()}})]));
-const P_BALL=prog('material pictures',[sceneSrc('LIVE LITE CUSTOM MATBALL')]);
+  [P,prog('own materials ('+n+')',[sceneSrc(d+' CUSTOM'),...(n==='full'?[sceneSrc('REFINE LITE'+(d.includes('BAKED')?' BAKED':'')+' CUSTOM')]:[])],{own:true,off:P.st<0,onUse:()=>{markDirty()}})]));
+const P_BALL=prog('material pictures',[sceneSrc('LIVE LITE CUSTOM MATBALL')],{own:true});
 P_ALL.push(...TWINS.values(),P_BALL);
 const wantTwins=()=>{for(const P of [P_LIVEB,P_SCENEB]){const T=TWINS.get(off(P)?(P===P_LIVEB?P_LIVE:P_SCENE):P);if(T.st===0){build(T);return}if(T.st===1)return}};   /* one at a time, moving frames first */
 const twinsReady=()=>[P_LIVEB,P_SCENEB].every(P=>{const T=TWINS.get(off(P)?(P===P_LIVEB?P_LIVE:P_SCENE):P);return ok(T)||off(T)});
@@ -2854,7 +2883,7 @@ function camBasis(c){const cp=Math.cos(c.pitch),f=[Math.sin(c.yaw)*cp,Math.sin(c
    A layer: p pattern, size 0..1, st stretch -1..1, tilt, turn (degrees), seed, amt strength, cover (share of the surface), soft; a, b colours; mode 0 mix, 1 multiply, 2 add;
    mask 0 or +-(layer + 1): only inside / around that lower layer; col, bump -1..1, shine -1..1, metal, glow: what it drives; on 0 everywhere, 1 tops, 2 sides, 3 undersides, steep 0..1;
    lo, hi: height range 0..1; world 1 = one pattern through all objects. MQ: 17 quantiles of each pattern's strength, then its mean U (tools/matcal.mjs), so "cover" is a true share */
-const PATS=[['noise','Soft noise'],['ridge','Ridges'],['marble','Marble'],['strata','Strata'],['wood','Wood'],['cells','Cells'],['cracks','Cracks'],['spots','Spots'],['tiles','Tiles'],['waves','Waves']];
+const PATS=[['noise','Noise'],['ridge','Ridges'],['marble','Marble'],['strata','Strata'],['wood','Wood'],['cells','Cells'],['cracks','Cracks'],['spots','Spots'],['tiles','Tiles'],['waves','Waves']];
 const MT_W=32,NLAY=3;
 const LAY0={p:0,size:.5,st:0,tilt:0,turn:0,seed:0,amt:1,cover:.5,soft:.2,a:'#6d6a52',b:'#8f8b6a',mode:0,mask:0,col:1,bump:.3,shine:-.4,metal:0,glow:0,on:0,steep:.5,lo:0,hi:1,world:0};
 const MQ=/*MQ*/[[-0.044,0.249,0.316,0.361,0.395,0.424,0.451,0.475,0.499,0.523,0.548,0.574,0.604,0.639,0.684,0.752,1.052,0],[-0.12,0.268,0.355,0.413,0.457,0.493,0.524,0.552,0.579,0.603,0.626,0.649,0.672,0.696,0.722,0.754,0.822,0],[0,0.005,0.019,0.043,0.076,0.118,0.169,0.227,0.294,0.366,0.444,0.529,0.618,0.709,0.804,0.899,0.975,0],[0.045,0.21,0.267,0.302,0.337,0.377,0.406,0.455,0.489,0.54,0.577,0.634,0.692,0.725,0.777,0.833,0.971,0.511],[0,0.003,0.011,0.024,0.042,0.066,0.095,0.129,0.167,0.211,0.259,0.31,0.366,0.426,0.487,0.567,0.772,0.339],[0,0.034,0.07,0.104,0.141,0.177,0.214,0.252,0.291,0.331,0.373,0.417,0.463,0.514,0.571,0.645,0.832,0.433],[0.169,0.356,0.428,0.486,0.537,0.583,0.627,0.669,0.709,0.748,0.786,0.823,0.86,0.896,0.931,0.966,1,1],[0,0,0,0.071,0.129,0.179,0.223,0.264,0.303,0.342,0.381,0.423,0.468,0.519,0.581,0.668,0.934,0.471],[0,0.054,0.11,0.169,0.229,0.295,0.364,0.437,0.517,0.603,0.696,0.801,0.92,1,1,1,1,0.5],[0,0.01,0.038,0.085,0.146,0.222,0.309,0.403,0.501,0.598,0.691,0.777,0.853,0.916,0.962,0.99,1,0]]/*MQ*/;
@@ -2913,9 +2942,10 @@ function ballPic(m,px=92){if(P_BALL.st===0)build(P_BALL);if(!ok(P_BALL))return n
   for(let j=0;j<px;j++)for(let i=0;i<px;i++){const s=[0,0,0];let a=0;for(let v=0;v<2;v++)for(let u=0;u<2;u++){const k=((N-1-2*j-v)*N+2*i+u)*4;if(px8[k+3]>0){a+=.25;for(let e=0;e<3;e++)s[e]+=q(px8[k+e]*.8)}}
     const k=(j*px+i)*4;for(let e=0;e<3;e++)id.data[k+e]=a?s[e]/(4*a):0;id.data[k+3]=255*a}
   x.putImageData(id,0,0);return c.toDataURL('image/png')}
-let matTex=null,matUp=null;
-function bindMats(p){gl.activeTexture(gl.TEXTURE11);if(!matTex){matTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,matTex);gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA32F,MT_W,16);for(const k of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,k,gl.NEAREST)}
-  else gl.bindTexture(gl.TEXTURE_2D,matTex);if(matUp!==PK.mats){gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,MT_W,16,gl.RGBA,gl.FLOAT,PK.mats);matUp=PK.mats}gl.uniform1i(U(p,'uMatT'),11)}
+let matBuf=null,matUp=null;
+function bindMats(p){if(p.ub===undefined){p.ub=gl.getUniformBlockIndex(p.prog,'UMat');if(p.ub!==gl.INVALID_INDEX)gl.uniformBlockBinding(p.prog,p.ub,1)}if(p.ub===gl.INVALID_INDEX)return;
+  if(!matBuf){matBuf=gl.createBuffer();gl.bindBuffer(gl.UNIFORM_BUFFER,matBuf);gl.bufferData(gl.UNIFORM_BUFFER,MT_W*16*16,gl.DYNAMIC_DRAW)}
+  if(matUp!==PK.mats){gl.bindBuffer(gl.UNIFORM_BUFFER,matBuf);gl.bufferSubData(gl.UNIFORM_BUFFER,0,PK.mats);matUp=PK.mats}gl.bindBufferBase(gl.UNIFORM_BUFFER,1,matBuf)}
 function packObjects(){
   const objs=S.objects.filter(isSdf),mts=S.objects.filter(o=>o.type==='mountain'),lts=S.objects.filter(o=>o.type==='light');
   const A=new Float32Array(64),B=new Float32Array(64),C=new Float32Array(64),Dd=new Float32Array(64),E=new Float32Array(64),M=new Float32Array(16),mats=new Float32Array(MT_W*64);let nCust=0;const LA=new Float32Array(16),LB=new Float32Array(16);
@@ -3000,7 +3030,7 @@ function setUniforms(p,o){
   gl.activeTexture(gl.TEXTURE9);gl.bindTexture(gl.TEXTURE_3D,cn.done?cdTex:dummy3D);gl.uniform1i(U(p,'uCD'),9);gl.uniform1f(U(p,'uCNOn'),cn.done?1:0);
   /* v18 cloud coverage on unit 10: whenever a window of it exists (also at night, with cloud shadows off, and in helper passes) */
   {const w=cm.raw?cmWin(cm.raw):[0,0,1];gl.activeTexture(gl.TEXTURE10);gl.bindTexture(gl.TEXTURE_2D,cm.raw?cmRaw[cm.cur].t:dummyTex);gl.uniform1i(U(p,'uCRaw'),10);gl.uniform4f(U(p,'uCRawL'),w[0],w[1],1/w[2],cm.raw?1:0)}
-  if(U(p,'uMatT'))bindMats(p);   /* v22 own materials on unit 11: only the twins have it */
+  if(p.own)bindMats(p);   /* v22 own materials: only the twins read them */
   gl.activeTexture(gl.TEXTURE0);
   gl.uniform4fv(U(p,'uMtn'),PK.M);gl.uniform1i(U(p,'uMtnCount'),PK.nMt);gl.uniform1f(U(p,'uMaxH'),PK.maxH);
   const Wt=S.water;gl.uniform1i(U(p,'uWaterOn'),Wt.on?1:0);gl.uniform1f(U(p,'uWaterLevel'),Wt.level);gl.uniform1f(U(p,'uWaves'),Wt.waves);
@@ -3619,7 +3649,7 @@ function frame(now){
     if(!thumbQueue.length)idleBuild(now);else if(!moving&&thumbReady()){const job=thumbQueue.shift();try{job()}catch(e){console.warn(e)}showStill()}
   }
   prevMoving=moving;
-  updateRing(moving);updateGizmo();if(tedDirty&&now-tedDrawT>60)drawTed();
+  matWork(moving);updateRing(moving);updateGizmo();if(tedDirty&&now-tedDrawT>60)drawTed();
 }
 
 /* ---------------- thumbnails rendered by the engine ---------------- */
@@ -3773,7 +3803,9 @@ function duplicateSel(){const o=selected();if(!o)return;const c=JSON.parse(JSON.
 const MODES=['Solid','Carve','Blend'];
 function cycleMode(){const o=selected();if(!o||!isSdf(o))return;o.mode=(o.mode+1)%3;repack();markDirty();commit();if(lab==='object')openLab('object')}
 function randomMat(o){if(o.type==='light'){o.color=Math.random()<.5?pickOne(LIGHT_COLS):hsl(rand(0,360),rand(60,100),rand(60,75))}
-  else{o.mat=Math.floor(Math.random()*MATS.length);o.color=Math.random()<.5?MATS[o.mat].c:hsl(rand(0,360),rand(30,80),rand(35,70))}repack();markDirty();commit();if(lab==='object')openLab('object')}
+  else if(o.cm&&labOpen!==null&&lab==='object'){Object.assign(o,randomOwn())}
+  else if(Math.random()<.45)applyMat(o,pickOne(OWN));
+  else{delete o.cm;o.mat=Math.floor(Math.random()*MATS.length);o.color=Math.random()<.5?MATS[o.mat].c:hsl(rand(0,360),rand(30,80),rand(35,70))}repack();markDirty();commit();if(lab==='object')openLab('object')}
 
 /* ---------------- brush painting ---------------- */
 // v8: smooth / flatten / erode read the unpainted height from a lazily filled cache at heightmap resolution
@@ -3925,7 +3957,7 @@ addEventListener('blur',()=>keys.clear());
 /* ---------------- undo / autosave ---------------- */
 let undoS=[],redoS=[],lastSnap='',pendingHmap=null,saveTimer=0,commitTimer=0;
 function snap(){const {cam,dots,sel,render,brush,...rest}=S;return JSON.stringify(rest)}
-function commit(){clearTimeout(commitTimer);const s=snap();if(s===lastSnap&&!pendingHmap)return;undoS.push({j:lastSnap,h:pendingHmap});if(undoS.length>150)undoS.shift();pendingHmap=null;redoS.length=0;lastSnap=s;scheduleSave(true);updUndo()}
+function commit(){hoverOff();clearTimeout(commitTimer);const s=snap();if(s===lastSnap&&!pendingHmap)return;undoS.push({j:lastSnap,h:pendingHmap});if(undoS.length>150)undoS.shift();pendingHmap=null;redoS.length=0;lastSnap=s;scheduleSave(true);updUndo()}
 function commitSoon(){clearTimeout(commitTimer);commitTimer=setTimeout(commit,400)}
 function applySnap(j){const o=JSON.parse(j);Object.assign(S,o);if(!S.objects.some(x=>x.uid===S.sel))S.sel=-1;repack();markDirty();tedDirty=true;if(lab)openLab(lab,true)}
 function doUndo(){if(ero)finishErosion();const e=undoS.pop();if(!e)return toast('Nothing to undo');redoS.push({j:lastSnap,h:e.h?hmap.slice():null});if(e.h){hmap=e.h;uploadHmap()}applySnap(e.j);lastSnap=e.j;scheduleSave(true);updUndo()}
@@ -3934,12 +3966,13 @@ function updUndo(){$('#undo').disabled=!undoS.length;$('#redo').disabled=!redoS.
 function f32ToB64(a){const q=new Int16Array(a.length);for(let i=0;i<a.length;i++)q[i]=clamp(Math.round(a[i]*20),-32767,32767);const b=new Uint8Array(q.buffer);let s='';for(let i=0;i<b.length;i+=8192)s+=String.fromCharCode.apply(null,b.subarray(i,i+8192));return btoa(s)}
 function b64ToF32(s){const b=Uint8Array.from(atob(s),c=>c.charCodeAt(0));const q=new Int16Array(b.buffer);const a=new Float32Array(q.length);for(let i=0;i<q.length;i++)a[i]=q[i]/20;return a}
 let hmapSavedVersion=0,hmapVersion=0;
-function saveNow(){try{localStorage.setItem('mesa.scene',JSON.stringify({...S,uidN,time:+clock.t.toFixed(2)}));
-  if(hmapVersion!==hmapSavedVersion){localStorage.setItem('mesa.hmap',hmapMax>0||hmap.some(v=>v!==0)?f32ToB64(hmap):'');hmapSavedVersion=hmapVersion}}catch(e){}}
+function saveNow(){try{localStorage.setItem('mesa.scene',unhovered(()=>JSON.stringify({...S,uidN,time:+clock.t.toFixed(2)})));
+  if(hmapVersion!==hmapSavedVersion){localStorage.setItem('mesa.hmap',hmapMax>0||hmap.some(v=>v!==0)?f32ToB64(hmap):'');hmapSavedVersion=hmapVersion}saveBad=0}catch(e){if(!saveBad++)toast('This browser won\'t store the scene. Render lab → Copy scene keeps it safe')}}
+let saveBad=0;   /* (full or blocked storage: said once, work goes on) */
 function scheduleSave(withH){if(withH)hmapVersion++;clearTimeout(saveTimer);saveTimer=setTimeout(saveNow,800)}
 /* a scene without a lens was saved before v20: its land and water start without what v20 added (the sliders bring it in) */
 const oldLand=o=>o.lens?{}:{detail:0},oldWater=o=>o.lens?{}:{caustics:0,bed:0},oldObjects=o=>{const O=o.render?.out;if(O&&!O.v){O.v=21;O.samples={16:8,64:16,256:64,1024:256}[O.samples]||16}   /* v21 needs a quarter of the samples */
-  if(!o.lens)for(const b of o.objects||[]){if(b.tex==null)b.tex=0;if(b.through==null&&b.mat!==9)b.through=0}return o};
+  if(!o.lens)for(const b of o.objects||[]){if(b.tex==null)b.tex=0;if(b.through==null&&b.mat!==9)b.through=0}for(const b of o.objects||[])if(b.cm){const c=cleanCm(b.cm);if(c){b.cm=c;b.mat=standIn(c)}else delete b.cm}return o};
 let oldLook=false;const OLD_LOOK='Your scene kept its old look. Try Render lab → Lens';
 function loadSaved(){try{const s=localStorage.getItem('mesa.scene');if(!s)return false;const o=JSON.parse(s);if(o.v!==1)return false;oldObjects(o);const d=defaultState();
   S={...d,...o,sun:{...d.sun,...o.sun},sky:{...d.sky,cirrus:0,cloudVol:false,fogBanks:0,...o.sky},terrain:{...d.terrain,...oldLand(o),...o.terrain},water:{...d.water,...oldWater(o),...o.water},lens:{...d.lens,...(o.lens||{look:'classic',bloom:0,rim:0})},cam:{...d.cam,...o.cam},render:{...d.render,...o.render},brush:{...d.brush,...o.brush,mode:'off'},dots:{...d.dots,...o.dots}};
@@ -3968,7 +4001,7 @@ function refreshLabValues(){liveSliders.forEach(f=>f())}
 
 /* ---------------- labs ---------------- */
 let lab=null;
-function openLab(name,keepScroll){
+function openLab(name,keepScroll){hoverOff();
   const body=$('#pbody');const sc=body.scrollTop;liveSliders.length=0;body.innerHTML='';lab=name;tedCanvas=null;
   document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.lab===name));
   $('#panel').classList.remove('hide');
@@ -3977,7 +4010,7 @@ function openLab(name,keepScroll){
   ({sky:buildSky,terrain:buildTerrain,object:buildObject,render:buildRender,help:buildHelp})[name](body);
   if(keepScroll)body.scrollTop=sc;markDirty();updateFrameGuide();
 }
-function closeLab(){lab=null;tedCanvas=null;frameEl.classList.add('hide');$('#panel').classList.add('hide');document.querySelectorAll('.tab').forEach(t=>t.classList.remove('on'));brushHover=false;markDirty()}
+function closeLab(){hoverOff();lab=null;tedCanvas=null;frameEl.classList.add('hide');$('#panel').classList.add('hide');document.querySelectorAll('.tab').forEach(t=>t.classList.remove('on'));brushHover=false;markDirty()}
 document.querySelectorAll('.tab').forEach(t=>t.addEventListener('click',()=>lab===t.dataset.lab?closeLab():openLab(t.dataset.lab)));
 $('#pclose').onclick=closeLab;
 $('#pdice').onclick=()=>{if(lab==='sky')randomSky();else if(lab==='terrain')randomTerrain();else if(lab==='object'){const o=selected();if(o&&o.type!=='mountain')randomMat(o);else toast('Select an object first')}};
@@ -4252,7 +4285,7 @@ function buildObject(b){
   const o=selected();
   if(!o){
     const list=el('div',{class:'objlist'});
-    S.objects.forEach(x=>list.append(el('button',{onclick:()=>{select(x.uid);openLab('object')}},el('span',{text:TYPE_NAMES[x.type]}),el('span',{style:'color:var(--dim)',text:x.type==='mountain'?'terrain':x.type==='light'?'light':MATS[x.mat].n}))));
+    S.objects.forEach(x=>list.append(el('button',{onclick:()=>{select(x.uid);openLab('object')}},el('span',{text:TYPE_NAMES[x.type]}),el('span',{style:'color:var(--dim)',text:x.type==='mountain'?'terrain':x.type==='light'?'light':x.cm?.n||MATS[x.mat].n}))));
     b.append(section('Nothing selected',el('p',{class:'note',text:'Click an object in the scene to select it, or pick one here. Add new ones from the Create palette at the top.'})),section('In this scene',S.objects.length?list:el('p',{class:'note',text:'No objects yet.'})));
     return;
   }
@@ -4274,11 +4307,118 @@ function buildObject(b){
     slider('Size',()=>o.size[0],v=>{const k=v/o.size[0];o.size=o.size.map(s=>s*k)},1,300,.5),
     more(slider('Width',()=>o.size[0],v=>o.size[0]=v,.5,300,.5),slider('Height',()=>o.size[1],v=>o.size[1]=v,.5,300,.5),slider('Depth',()=>o.size[2],v=>o.size[2]=v,.5,300,.5),slider('Lift',()=>o.pos[1],v=>o.pos[1]=v,-400,1200,.5)),
     slider('Rotation',()=>o.rot,v=>o.rot=v,0,360,1,v=>Math.round(v)+'°'),head));
-  const grid=el('div',{class:'swatches'});
-  MATS.forEach((m,i)=>grid.append(el('button',{class:'swb'+(o.mat===i?' on':''),'aria-label':m.n,onclick:()=>{o.mat=i;o.color=m.c;changed();commit();openLab('object',true)}},el('i',{style:`background:${m.bg}`}),el('span',{text:m.n}))));
-  b.append(section('Materials lab — 3D solid textures',grid,colorIn('Tint',()=>o.color,v=>o.color=v),
-    slider('Texture',()=>o.tex??1,v=>o.tex=v,0,2,.01),slider('Gloss',()=>o.gloss||0,v=>o.gloss=v,-1,1,.01),
-    o.mat>8?slider('Light through',()=>o.through??1,v=>o.through=v,0,1,.01):null));
+  buildMats(b,o);
+}
+/* ---------------- v22 materials lab ----------------
+   A material as it travels: {n, c, tex, gloss, through, mat | cm}. The library holds those with an id; objects carry a copy (see packMat). */
+const matFields=['mat','color','tex','gloss','through','cm'],matCopy=o=>JSON.stringify(matFields.map(k=>o[k]??null)),matPaste=(o,j)=>JSON.parse(j).forEach((v,i)=>{if(v===null)delete o[matFields[i]];else o[matFields[i]]=v});
+function applyMat(o,m){if(!m.cm){delete o.cm;o.mat=m.mat;o.color=m.c;return}
+  o.cm=JSON.parse(JSON.stringify({...m.cm,n:m.n,id:m.id}));o.mat=standIn(o.cm);o.color=m.c;o.tex=m.tex??1;o.gloss=m.gloss||0;if(m.through!=null)o.through=m.through;else delete o.through}
+const matOf=o=>({n:o.cm.n,c:o.color,tex:o.tex??1,gloss:o.gloss||0,...(o.through!=null?{through:o.through}:{}),cm:(({n,id,...r})=>r)(o.cm)});
+/* anything from outside (files, storage) is checked field by field: a bad number must not reach the renderer */
+const hexOK=(v,d)=>/^#[0-9a-f]{6}$/i.test(v)?v:d,numOK=(v,a,b,d)=>typeof v==='number'&&isFinite(v)?clamp(v,a,b):d,LAYR={p:[0,9,1],size:[0,1],st:[-1,1],tilt:[-180,180],turn:[-360,360],seed:[0,1e4],amt:[0,1],cover:[0,1],soft:[0,1],mode:[0,2,1],mask:[-2,2,1],col:[0,1],bump:[-1,1],shine:[-1,1],metal:[0,1],glow:[0,1],on:[0,3,1],steep:[0,1],lo:[0,1],hi:[0,1],world:[0,1,1]};
+function cleanLay(l){const r={};if(!l||typeof l!=='object')return null;for(const k in LAYR){const [a,b,i]=LAYR[k],v=numOK(l[k],a,b,LAY0[k]);r[k]=i?Math.round(v):v}r.a=hexOK(l.a,LAY0.a);r.b=hexOK(l.b,LAY0.b);if(typeof l.n==='string')r.n=l.n.slice(0,40);return r}
+function cleanCm(m){if(!m||typeof m!=='object'||!Array.isArray(m.layers))return null;return {n:String(m.n??'My material').slice(0,40),...(m.id?{id:String(m.id).slice(0,40)}:{}),base:Math.round(numOK(m.base,-1,MATS.length-1,-1)),rough:numOK(m.rough,.01,1,.6),metal:numOK(m.metal,0,1,0),layers:m.layers.slice(0,NLAY).map(cleanLay).filter(Boolean)}}
+const cleanMat=m=>{const cm=m&&cleanCm(m.cm);return cm&&{id:String(m.id||newId()).slice(0,40),n:String(m.n||cm.n).slice(0,40),c:hexOK(m.c,'#8d857b'),tex:numOK(m.tex,0,2,1),gloss:numOK(m.gloss,-1,1,0),...(m.through!=null?{through:numOK(m.through,0,1,1)}:{}),cm:(({n,id,...r})=>r)(cm)}};
+/* the library: its own key in the browser's storage, read again before every change (another tab may have added something) */
+const LIBK='mesa.materials',newId=()=>'m'+Date.now().toString(36)+Math.random().toString(36).slice(2,7);let LIB=[],libGone=null,libBad=false;
+function libLoad(){try{const j=localStorage.getItem(LIBK);if(j){const a=JSON.parse(j).mats;if(Array.isArray(a)){const k=LIB.filter(m=>m.unsaved&&!a.some(x=>x.id===m.id));LIB=[...a.map(cleanMat).filter(Boolean),...k]}}}catch(e){}}
+function libStore(){try{localStorage.setItem(LIBK,JSON.stringify({v:1,mats:LIB.map(({unsaved,...m})=>m)}));LIB.forEach(m=>delete m.unsaved);libBad=false;return true}catch(e){libBad=true;return false}}
+function libDo(fn,msg){libLoad();fn();LIB.forEach(m=>{if(libBad)m.unsaved=1});const ok=libStore();if(!ok)LIB.forEach(m=>m.unsaved=1);toast(ok?msg:msg+' for now, but this browser won\'t store it. Render lab → Copy scene keeps it safe')}
+const sameMat=(a,b)=>{const k=({n,c,tex,gloss,through,cm})=>JSON.stringify([n,c,tex??1,gloss||0,through??null,cleanCm({...cm,n:'',id:undefined})]);return k(a)===k(b)};
+function libMerge(list){if(!Array.isArray(list))return 0;libLoad();let n=0;for(const x of list.slice(0,200)){const m=cleanMat(x);if(!m||LIB.some(y=>sameMat(y,m)))continue;if(LIB.some(y=>y.id===m.id))m.id=newId();LIB.push(m);n++}if(n&&!libStore())LIB.forEach(m=>m.unsaved=1);return n}
+addEventListener('storage',e=>{if(e.key===LIBK){libLoad();if(lab==='object'&&matTab==='mine')openLab('object',true)}});libLoad();
+const freeName=n=>{const b=n.replace(/ \d+$/,'');let k=2,r=n;while(LIB.some(m=>m.n===r))r=b+' '+k++;return r};
+/* hover = try it on; nothing is kept until the click */
+let matHover=null;
+/* what is saved is what was chosen, even while something else is being tried on */
+function unhovered(f){if(!matHover)return f();const {o,j}=matHover,t=matCopy(o);matPaste(o,j);try{return f()}finally{matPaste(o,t)}}
+function hoverOn(o,m){hoverOff();if(m.cm?o.cm&&o.cm.id===m.id&&sameMat({...matOf(o),n:m.n},m):!o.cm&&o.mat===m.mat&&o.color===m.c)return;matHover={o,j:matCopy(o)};applyMat(o,m);repack();markDirty()}
+function hoverOff(){if(!matHover)return;const {o,j}=matHover;matHover=null;matPaste(o,j);repack();markDirty()}
+/* pictures: drawn a few per frame once their little program is there, remembered by content */
+const picMemo=new Map(),picJobs=[];
+function picFor(elm,m,px=92){const k=px+JSON.stringify([m.mat,m.c,m.tex,m.gloss,m.cm]),u=picMemo.get(k),set=u=>{elm.classList.add('pic');elm.style.background=`url(${u}) center/cover no-repeat`};if(u){set(u);return}elm.__pic=k;
+  picJobs.push(()=>{if(!elm.isConnected||elm.__pic!==k)return false;const u=picMemo.get(k)||ballPic(m,px);if(!u)return false;if(picMemo.size>400)picMemo.clear();picMemo.set(k,u);set(u);return true})}
+let ballWarm=0;
+function matWork(moving){const on=lab==='object'&&$('#pbody .mats');if(booting||!boot.main())return;
+  if((on||PK.nCust)&&!P_ALL.some(P=>P.st===1))wantTwins();
+  const note=$('#twinnote');if(note){const bad=[...TWINS.values()].some(P=>P.st<0&&P.i>0),t=bad?'This graphics card can\'t draw layered materials, so you see the nearest built-in one.':twinsReady()?'':'Warming up… you see the nearest built-in material for a moment.';if(note.textContent!==t){note.textContent=t;note.style.display=t?'':'none'}}
+  if(!on||!picJobs.length||P_BALL.st<0)return;
+  if(P_BALL.st===0){if(!P_ALL.some(P=>P.st===1))build(P_BALL);return}
+  if(!P_BALL.used){if(can(P_BALL)){warm(P_BALL);ballWarm=frameK}return}   /* its first draw builds the pipeline: let that finish before a picture is read back */
+  if(frameK-ballWarm<3||!caughtUp()||interacting)return;
+  for(let n=0;n<(moving?1:3)&&picJobs.length;)if(picJobs.shift()())n++;}
+/* colours */
+function hexHsl(h){const n=parseInt(h.slice(1),16),r=(n>>16)/255,g=(n>>8&255)/255,b=(n&255)/255,M=Math.max(r,g,b),m=Math.min(r,g,b),d=M-m,l=(M+m)/2;let H=0;if(d)H=M===r?((g-b)/d+6)%6:M===g?(b-r)/d+2:(r-g)/d+4;return [H*60,d?d/(1-Math.abs(2*l-1))*100:0,l*100]}
+const hueBy=(h,a,s=1)=>{const c=hexHsl(h);return hsl((c[0]+a+360)%360,clamp(c[1]*s,0,100),c[2])};
+/* layers that look right at once: the quick start of every new layer, and what the dice draw from */
+const QUICK=[['Moss',{p:0,size:.42,cover:.72,soft:.3,a:'#39451a',b:'#8c9c3a',bump:.75,shine:-.8,on:1,steep:.42}],['Cracks',{p:6,size:.6,cover:.1,soft:.3,a:'#3a342e',b:'#15120f',bump:-.8,shine:-.7}],['Snow',{p:0,size:.6,cover:.96,soft:.5,a:'#cfdcec',b:'#ffffff',bump:.25,shine:-.25,on:1,steep:.55}],['Rust',{p:0,size:.55,cover:.5,soft:.22,a:'#3a180c',b:'#c4672c',bump:.7,shine:-.9}],
+  ['Veins',{p:2,size:.6,cover:.12,soft:.4,a:'#c9a24a',b:'#fff0c0',bump:.1,shine:.6,metal:.8}],['Strata',{p:3,size:.45,cover:1,soft:.5,a:'#8f7a68',b:'#ffffff',mode:1,bump:.7,shine:0}],['Speckles',{p:7,size:.25,cover:.16,soft:.2,a:'#2c2a28',b:'#5a5550',bump:.1,shine:0}],['Glow',{p:6,size:.55,cover:.07,soft:.5,a:'#0068d8',b:'#18e0b0',bump:-.3,shine:.3,glow:.6}],
+  ['Dust',{p:0,size:.75,cover:.6,soft:1,a:'#c9b79c',b:'#e6d8c0',amt:.7,bump:.05,shine:-.9,on:1,steep:.35}],['Scales',{p:5,size:.4,cover:.84,soft:.35,a:'#0a3a3c',b:'#2f9a68',bump:1,shine:.45}],['Tiles',{p:8,size:.5,cover:.9,soft:.12,a:'#e9e2d2',b:'#2f6f86',bump:.4,shine:.8}],['Stains',{p:1,size:.6,cover:.5,soft:1,a:'#ffffff',b:'#6d5a48',mode:1,bump:0,shine:0}]];
+const newLay=(q,k)=>({...LAY0,n:q[0],...q[1],seed:Math.floor(rand(1,900)),mask:0});
+function randomOwn(){const p=JSON.parse(JSON.stringify(pickOne(OWN))),h=Math.random()<.35?0:rand(-180,180),s=rand(.75,1.15),T=c=>hueBy(c,h,s),J=(v,d,a=0,b=1)=>clamp(v+rand(-d,d),a,b);
+  const L=p.cm.layers.map(l=>({...LAY0,...l,a:T(l.a),b:T(l.b),seed:Math.floor(rand(1,900)),size:J(l.size,.12),cover:l.cover>=.99?1:J(l.cover,l.cover*.3),turn:l.turn!=null?rand(0,360):0}));
+  if(Math.random()<.45){const q=newLay(pickOne(QUICK));q.a=T(q.a);q.b=T(q.b);if(L.length<NLAY)L.push(q);else L[2]=q}
+  const cm={...p.cm,layers:L,n:pickOne(['Lucky','Curious','Odd','Velvet','Distant','Quiet','Wild','Old','Bright','Strange'])+' '+pickOne(['stone','skin','shell','crust','glaze','relic','fruit','planet','metal','pebble'])};return {cm,mat:standIn(cm),color:T(p.c),tex:1,gloss:0}}
+/* the panel. labOpen: which row of the stack is open (0..2 = layer, 'base', null = none yet) */
+let labOpen=null,labMore=false,matTab='built',labUid=-1;
+const I={dice:'<rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r=".8" fill="currentColor"/><circle cx="15" cy="15" r=".8" fill="currentColor"/><circle cx="12" cy="12" r=".8" fill="currentColor"/>',up:'<path d="M6 14l6-6 6 6"/>',x:'<path d="M7 7l10 10M17 7 7 17"/>'};
+function icon(k,label,fn){const b=el('button',{class:'ib','aria-label':label,title:label,onclick:fn});b.innerHTML=`<svg viewBox="0 0 24 24">${I[k]}</svg>`;return b}
+function swatch(o,m,on,css){const i=el('i',{style:css?`background:${css}`:''}),b=el('button',{class:'swb'+(on?' on':''),'aria-label':m.n,onclick:()=>{hoverOff();applyMat(o,m);labOpen=null;changed();commit();openLab('object',true)}},i,el('span',{text:m.n}));
+  b.addEventListener('pointerenter',e=>{if(e.pointerType==='mouse')hoverOn(o,m)});b.addEventListener('pointerleave',()=>hoverOff());picFor(i,m);return b}
+function buildMats(b,o){
+  if(labUid!==o.uid){labUid=o.uid;labOpen=null;matTab=o.cm?(LIB.some(m=>m.id===o.cm.id)?'mine':'own'):'built'}
+  const redo=()=>openLab('object',true),edit=()=>{o.mat=standIn(o.cm);changed();commit();redo()};
+  const grid=el('div',{class:'swatches',style:'margin-top:8px'}),cur=o.cm&&LIB.find(m=>m.id===o.cm.id);
+  if(matTab==='built')MATS.forEach((m,i)=>grid.append(swatch(o,{n:m.n,c:m.c,mat:i},!o.cm&&o.mat===i,m.bg)));
+  else for(const m of matTab==='own'?OWN:LIB)grid.append(swatch(o,m,o.cm?.id===m.id));
+  const S1=section('Materials lab — 3D solid textures',seg('Which materials',[['built','Built-in'],['own','Ready-made'],['mine','Mine']],()=>matTab,v=>{matTab=v;redo()},'stack nolbl',true),grid);S1.classList.add('mats');b.append(S1);
+  if(matTab==='mine'){
+    if(!LIB.length)S1.append(el('p',{class:'note',text:'Nothing saved yet. Customize a material, then press Save, and it shows up here for every object and every scene.'}));
+    else if(cur){const nm=el('input',{class:'num',value:cur.n,maxlength:40,'aria-label':'Name of the saved material'});nm.addEventListener('change',()=>{const v=nm.value.trim();if(!v)return;libDo(()=>{const m=LIB.find(m=>m.id===cur.id);if(m)m.n=v},'Renamed');o.cm.n=v;commit();redo()});
+      S1.append(el('div',{class:'namerow',style:'margin-top:8px'},nm),el('div',{class:'btnrow'},el('button',{class:'btn sm',text:'Duplicate',onclick:()=>{const c={...JSON.parse(JSON.stringify(cur)),id:newId(),n:freeName(cur.n)};libDo(()=>LIB.splice(LIB.findIndex(m=>m.id===cur.id)+1,0,c),'Duplicated');applyMat(o,c);changed();commit();redo()}}),
+        el('button',{class:'btn sm',text:'Delete',onclick:()=>{libDo(()=>{const i=LIB.findIndex(m=>m.id===cur.id);if(i>=0)libGone={m:LIB.splice(i,1)[0],i}},'Deleted from My materials. Objects keep it');redo()}})))}
+    else if(LIB.length)S1.append(el('p',{class:'note',text:'Click one to use it here. Then you can rename, duplicate or delete it.'}));
+    if(libGone)S1.append(el('div',{class:'btnrow'},el('button',{class:'btn sm',text:`Bring back “${libGone.m.n}”`,onclick:()=>{const g=libGone;libGone=null;libDo(()=>LIB.splice(Math.min(g.i,LIB.length),0,g.m),'It\'s back');redo()}})))}
+  const base=()=>[colorIn('Tint',()=>o.color,v=>o.color=v),o.cm&&o.cm.base<0?null:slider('Texture',()=>o.tex??1,v=>o.tex=v,0,2,.01),slider('Gloss',()=>o.gloss||0,v=>o.gloss=v,-1,1,.01),o.mat>8?slider('Light through',()=>o.through??1,v=>o.through=v,0,1,.01):null];
+  const add=q=>{o.cm.layers.push(newLay(q));labOpen=o.cm.layers.length-1;edit()};
+  if(!o.cm){S1.append(...base().filter(Boolean),el('div',{class:'btnrow'},el('button',{class:'btn pri',text:'Customize',onclick:()=>{o.cm={n:freeName('My '+MATS[o.mat].n.toLowerCase()),base:o.mat,rough:.6,metal:0,layers:[]};labOpen='base';changed();commit();redo()}})),
+    el('p',{class:'note',text:'Customize starts from exactly what you see and lets you lay up to three textures over it.'}));return}
+  /* --- the stack --- */
+  const m=o.cm;if(labOpen===null)labOpen=m.layers.length?m.layers.length-1:'base';if(typeof labOpen==='number'&&!m.layers[labOpen])labOpen='base';
+  const nm=el('input',{class:'num',value:m.n,maxlength:40,'aria-label':'Name of this material'});nm.addEventListener('change',()=>{m.n=nm.value.trim()||m.n;commit();redo()});
+  const S2=section('This material',el('div',{class:'namerow'},nm,icon('dice','Surprise me: a whole new material',()=>{Object.assign(o,randomOwn());labOpen=null;changed();commit();redo()})),el('p',{class:'note',id:'twinnote',style:'display:none',text:''}));
+  const saveRow=el('div',{class:'btnrow'}),drawSave=()=>{const c=LIB.find(x=>x.id===m.id),same=c&&sameMat({...matOf(o),n:c.n},c);saveRow.innerHTML='';
+    const put=(asNew)=>{const id=asNew||!c?newId():c.id,n=asNew||!c?freeName(m.n):m.n,x={id,...matOf(o),n};libDo(()=>{const i=LIB.findIndex(q=>q.id===id);if(i>=0)LIB[i]=x;else LIB.push(x)},c&&!asNew?'Updated':'Saved to My materials');m.id=id;m.n=n;matTab='mine';commit();redo()};
+    if(c&&same)saveRow.append(el('span',{class:'note',style:'margin:0;align-self:center',text:'Saved in My materials'}));
+    else saveRow.append(el('button',{class:'btn pri',text:c?'Update saved':'Save',onclick:()=>put(false)}),c?el('button',{class:'btn',text:'Save as new',onclick:()=>put(true)}):null)};
+  const row=(key,name,sub,pic,body,...icons)=>{const i=el('i'),open=labOpen===key,r=el('div',{class:'lay'+(open?' open':'')},el('div',{class:'layh'},el('button',{class:'nm','aria-expanded':open,onclick:()=>{labOpen=open?'':key;redo()}},i,el('span',{text:name}),el('small',{text:sub})),...icons));
+    r.draw=()=>picFor(i,pic(),64);r.draw();if(open)r.append(el('div',{class:'layb'},...body().flat().filter(Boolean)));return r};
+  const rows=[];
+  for(let k=m.layers.length-1;k>=0;k--){const l=m.layers[k];for(const q in LAY0)if(l[q]===undefined)l[q]=LAY0[q];
+    const sl=(t,f,a,b2,st=.01,fm)=>slider(t,()=>l[f],v=>l[f]=v,a,b2,st,fm),deg=v=>Math.round(v)+'°',pc=v=>Math.round(v*100)+'%';
+    rows.push(row(k,l.n||PATS[l.p][1],((l.n||PATS[l.p][1])===PATS[l.p][1]?'':PATS[l.p][1])+(l.on?[,' · on tops',' · on sides',' · underneath'][l.on]:'')+(l.mask?' · masked':''),()=>({c:'#4a4d52',cm:{base:-1,rough:.5,metal:0,layers:[{...l,mask:0,on:0,lo:0,hi:1,world:0,mode:l.mode===1?0:l.mode,cover:Math.max(l.cover,.12)}]}}),
+      ()=>{const P=el('div',{class:'minis p5'});PATS.forEach(([,t],i)=>{const g=el('i');P.append(el('button',{class:l.p===i?'on':'','aria-label':t,onclick:()=>{l.p=i;delete l.n;if(i===6&&l.cover>.3)l.cover=.12;edit()}},g,el('span',{text:t})));picFor(g,{c:'#1d2024',cm:{base:-1,rough:.6,metal:0,layers:[{p:i,size:.45,seed:3,cover:i===6||i===2?.2:i===7?.35:i===8?.9:.6,soft:.35,a:'#7d828a',b:'#f2efe8',bump:.4,shine:0}]}},76)});
+        const col=f=>{const c=el('input',{type:'color','aria-label':f==='a'?'First colour':'Second colour'});c.value=l[f];c.addEventListener('input',()=>{l[f]=c.value;changed()});c.addEventListener('change',commit);return c};
+        const masks=[[0,'Off']];for(let j=0;j<k;j++)masks.push([j+1,'In '+(m.layers[j].n||PATS[m.layers[j].p][1])],[-(j+1),'Around it']);
+        const D=el('details',labMore?{open:''}:{},el('summary',{text:'More'}),
+          seg('Blend',[[0,'Mix'],[1,'Multiply'],[2,'Add']],()=>l.mode,v=>l.mode=v),
+          k>0?seg('Masked by another layer',masks,()=>l.mask,v=>{l.mask=v},'stack'):null,
+          sl('Colour','col',0,1,.01,pc),sl('Shine','shine',-1,1),sl('Metal','metal',0,1),sl('Glow','glow',0,1),
+          sl('Stretch','st',-1,1),sl('Tilt','tilt',-90,90,1,deg),sl('Turn','turn',0,360,1,deg),
+          l.on?sl('Steepness','steep',0,1):null,sl('From height','lo',0,1,.01,pc),sl('To height','hi',0,1,.01,pc),
+          seg('Texture in',[[0,'Object'],[1,'World']],()=>l.world,v=>{l.world=v;if(v)toast('One pattern now runs through every object that uses World')}));
+        D.addEventListener('toggle',()=>labMore=D.open);
+        return [P,el('div',{class:'two'},el('span',{text:'Colours'}),col('a'),col('b')),sl('Size','size',0,1),sl('Cover','cover',0,1,.01,pc),sl('Softness','soft',0,1),sl('Strength','amt',0,1,.01,pc),sl('Bump','bump',-1,1),
+          seg('Where',[[0,'All over'],[1,'Tops'],[2,'Sides'],[3,'Under']],()=>l.on,v=>{l.on=v;edit()},'tight',true),D]},
+      icon('dice','Roll the dice for this layer',()=>{const q=newLay(pickOne(QUICK)),h=rand(-60,60);Object.assign(l,q,{a:hueBy(q.a,h),b:hueBy(q.b,h),size:clamp(q.size+rand(-.18,.18),0,1),mask:l.mask});labOpen=k;edit()}),
+      k<m.layers.length-1?icon('up','Move this layer up',()=>{[m.layers[k],m.layers[k+1]]=[m.layers[k+1],m.layers[k]];const fix=x=>{const a=Math.abs(x.mask),s=Math.sign(x.mask);if(a===k+1)x.mask=s*(k+2);else if(a===k+2)x.mask=s*(k+1)};m.layers.forEach(fix);m.layers.forEach((x,j)=>{if(Math.abs(x.mask)>j)x.mask=0});if(labOpen===k)labOpen=k+1;else if(labOpen===k+1)labOpen=k;edit()}):null,
+      icon('x','Remove this layer',()=>{m.layers.splice(k,1);m.layers.forEach((x,j)=>{const a=Math.abs(x.mask);if(a===k+1)x.mask=0;else if(a>k+1)x.mask-=Math.sign(x.mask);if(Math.abs(x.mask)>j)x.mask=0});if(labOpen===k)labOpen='';else if(labOpen>k)labOpen--;edit()})))}
+  rows.push(row('base','Base',m.base<0?'Plain':MATS[m.base].n,()=>({c:o.color,tex:o.tex,cm:{...m,layers:[]}}),()=>{const G=el('div',{class:'minis'});for(let i=-1;i<MATS.length;i++){const t=i<0?'Plain':MATS[i].n,B=el('button',{class:m.base===i?'on':'','aria-label':'Base: '+t,title:t,onclick:()=>{m.base=i;edit()}});G.append(B);picFor(B,i<0?{c:'#b9bcc2',cm:{base:-1,rough:.6,metal:0,layers:[]}}:{mat:i,c:MATS[i].c},64)}
+    return [G,m.base<0?slider('Shine',()=>1-Math.sqrt(m.rough),v=>m.rough=clamp((1-v)*(1-v),.01,1),0,.9,.01):null,m.base<0?slider('Metal',()=>m.metal,v=>{m.metal=v;o.mat=standIn(m)},0,1,.01):null,...base()]}));
+  if(m.layers.length<NLAY){const g=el('div',{class:'btngrid'});QUICK.forEach(q=>g.append(el('button',{class:'btn sm',text:q[0],onclick:()=>add(q)})));S2.append(el('p',{class:'note',text:m.layers.length?'Add another layer on top':'Add a layer'}),g)}
+  S2.append(...rows,saveRow);drawSave();
+  const upd=()=>{rows.forEach(r=>r.draw());drawSave()};S2.addEventListener('change',upd);S2.addEventListener('click',()=>setTimeout(()=>{if(S2.isConnected)upd()}));b.append(S2);
 }
 const rimSlider=()=>slider('Rim light',()=>S.lens.rim,v=>S.lens.rim=v,0,1,.01);
 function buildRender(b){
@@ -4423,7 +4563,7 @@ function toHalf(v){if(!(v<65504))v=v!==v?0:65504;f32b[0]=v;const x=u32b[0],s=(x>
   if(e<=0){if(e<-10)return s;const mm=m|0x800000,sh=14-e;let hv=mm>>>sh;if((mm>>>(sh-1))&1)hv++;return s|hv}
   let hv=s|(e<<10)|(m>>>13);if(m&0x1000)hv++;return hv}
 function startRender(){
-  if(rj)return;
+  if(rj)return;hoverOff();
   if(!need(P_POST)){startExport();return}   // no float render targets: the old window-size path
   if(ero)finishErosion();
   const [w,h]=outDims(),o=S.render.out,N=o.samples;
@@ -4598,11 +4738,11 @@ async function completeRender(){
     el('span',{class:'note',style:'margin:0',text:`${J.w}×${J.h} · ${J.N} samples · ${fmtDur(secs)} · ${mb} MB`})),
     framed?el('p',{class:'note',style:'margin:0',text:J.fmt==='exr'?'If this viewer blocks the download, open Mesa from its file (the offline copy) to save EXR files.':'If this viewer blocks the download, right-click the picture and choose Save image: that file is the full-size '+(J.fmt==='png16'?'16-bit ':'')+'PNG.'}):null);
 }
-async function copyScene(){const data=JSON.stringify({mesa:1,scene:{...S,uidN,time:+clock.t.toFixed(2)},hmap:hmap.some(v=>v!==0)?f32ToB64(hmap):''});
+async function copyScene(){hoverOff();const data=JSON.stringify({mesa:1,...(LIB.length?{mats:LIB}:{}),scene:{...S,uidN,time:+clock.t.toFixed(2)},hmap:hmap.some(v=>v!==0)?f32ToB64(hmap):''});
   try{await navigator.clipboard.writeText(data);toast('Scene copied — paste it into a .json file to keep it')}catch(e){const ta=el('textarea',{readonly:''});ta.value=data;openModal(el('p',{text:'Copy this scene text:'}),ta,el('div',{class:'btnrow'},el('button',{class:'btn',text:'Close',onclick:closeModal})));ta.select()}}
 const fileIn=el('input',{type:'file',accept:'.json,application/json,text/plain',style:'display:none'});document.body.append(fileIn);
 fileIn.addEventListener('change',async()=>{const f=fileIn.files[0];if(!f)return;try{const o=JSON.parse(await f.text());if(!o.scene)throw 0;oldObjects(o.scene);pendingHmap=hmap.slice();
-  const d=defaultState();S={...d,...o.scene,sun:{...d.sun,...o.scene.sun},water:{...d.water,...oldWater(o.scene),...o.scene.water},lens:{...d.lens,...(o.scene.lens||{look:'classic',bloom:0,rim:0})},cam:{...d.cam,...o.scene.cam},erode:{...d.erode,...o.scene.erode},sky:{...d.sky,cirrus:0,cloudVol:false,fogBanks:0,...o.scene.sky},terrain:{...d.terrain,...oldLand(o.scene),...o.scene.terrain},render:{...d.render,...o.scene.render},brush:{...d.brush},dots:{...d.dots,...o.scene.dots}};uidN=o.scene.uidN||200;clock.t=+o.scene.time||0;delete S.time;hmap=o.hmap?b64ToF32(o.hmap):new Float32Array(HM*HM);uploadHmap();repack();markDirty();commit();buildDots();if(lab)openLab(lab);toast(o.scene.lens?'Scene opened':OLD_LOOK)}catch(e){toast("That file isn't a Mesa scene")}fileIn.value=''});
+  const d=defaultState();S={...d,...o.scene,sun:{...d.sun,...o.scene.sun},water:{...d.water,...oldWater(o.scene),...o.scene.water},lens:{...d.lens,...(o.scene.lens||{look:'classic',bloom:0,rim:0})},cam:{...d.cam,...o.scene.cam},erode:{...d.erode,...o.scene.erode},sky:{...d.sky,cirrus:0,cloudVol:false,fogBanks:0,...o.scene.sky},terrain:{...d.terrain,...oldLand(o.scene),...o.scene.terrain},render:{...d.render,...o.scene.render},brush:{...d.brush},dots:{...d.dots,...o.scene.dots}};uidN=o.scene.uidN||200;clock.t=+o.scene.time||0;delete S.time;hmap=o.hmap?b64ToF32(o.hmap):new Float32Array(HM*HM);uploadHmap();repack();markDirty();commit();buildDots();const nm=libMerge(o.mats);if(lab)openLab(lab);toast(!o.scene.lens?OLD_LOOK:nm?`Scene opened · ${nm} new material${nm>1?'s':''} in My materials`:'Scene opened')}catch(e){toast("That file isn't a Mesa scene")}fileIn.value=''});
 function newScene(){pendingHmap=hmap.slice();const dots=S.dots,render=S.render,lens=S.lens;S=defaultState();S.dots=dots;S.render=render;S.lens=lens;hmap=new Float32Array(HM*HM);uploadHmap();seedScene();repack();markDirty();commit();if(lab)openLab(lab);toast('Fresh world')}
 
 /* ---------------- create palette ---------------- */
