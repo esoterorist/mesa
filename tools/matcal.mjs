@@ -1,0 +1,19 @@
+// Measures the ten solid patterns of the Materials lab: 17 quantiles of each one's strength and the mean of its colour coordinate, over 262144 random places.
+// Prints the table MQ for index.html (threshold for a given cover, average to fade to in the distance). Run it after changing pattern().  --write puts it in
+// Also checks every pattern's slope against finite differences.          node tools/matcal.mjs <index.html> [--write]
+import {open} from './lab.mjs';import fs from 'fs';
+const file=process.argv[2],p=await open(file,{w:64,h:64,edit:s=>s.replace('#elif defined(MATBALL)',`#elif defined(MATCAL)
+void main(){vec2 f=floor(gl_FragCoord.xy);vec3 h=fract(vec3(f.x*0.7548776662+f.y*0.5698402910,f.x*0.8191725134+f.y*0.6710436067,f.x*0.5497004779+f.y*0.3247179572));
+  vec3 x=(h-0.5)*90.;float U,V;vec3 N=normalize(hash33(f.xyy+0.5)+1e-3);vec4 q=pattern(uSel,x,1e-5,uSample==0?N:vec3(0,1,0),U);
+  if(uSample==0){fragColor=vec4(q.x,U,0,0);return;}
+  const float e=1.5e-3;vec3 d;N=vec3(0,1,0);for(int i=0;i<3;i++){vec3 o=vec3(i==0?e:0.,i==1?e:0.,i==2?e:0.);d[i]=(pattern(uSel,x+o,1e-5,N,V).x-pattern(uSel,x-o,1e-5,N,V).x)/(2.*e);}
+  fragColor=vec4(length(d-q.yzw),length(d),0,0);}
+#elif defined(MATBALL)`)});
+const r=await p.run(`(()=>{const P=prog('cal',[sceneSrc('LIVE LITE CUSTOM MATCAL')]);if(!need(P))return 'no';const n=512,T=makeTarget(n,n,F32N,gl.NEAREST),out=[];
+ for(let k=0;k<PATS.length;k++){const go=s=>{gl.bindFramebuffer(gl.FRAMEBUFFER,T.f);gl.viewport(0,0,n,n);gl.useProgram(P.prog);setUniforms(P,{res:[n,n]});gl.uniform1i(U(P,'uSel'),k);gl.uniform1i(U(P,'uSample'),s);gl.drawArrays(gl.TRIANGLES,0,3);const a=new Float32Array(n*n*4);gl.readPixels(0,0,n,n,gl.RGBA,gl.FLOAT,a);return a};
+  const a=go(0),v=[];let u=0;for(let i=0;i<a.length;i+=4){v.push(a[i]);u+=a[i+1]}v.sort((x,y)=>x-y);const q=[];for(let i=0;i<=16;i++)q.push(+v[Math.min(v.length-1,Math.round((i===0?.0005:i===16?.9995:i/16)*(v.length-1)))].toFixed(3));q.push(+Math.max(0,u/(n*n)).toFixed(3));
+  const g=go(1),er=[];let m=0;for(let i=0;i<g.length;i+=4){er.push(g[i]);m+=g[i+1]}er.sort((x,y)=>x-y);out.push({q,slope:m/(n*n),err90:er[Math.floor(er.length*.9)]})}return out})()`);
+if(typeof r==='string')throw new Error(r+p.errs);
+r.forEach((o,k)=>console.log(k,JSON.stringify(o.q),'mean slope',o.slope.toFixed(2),'slope error (90 % below)',o.err90.toFixed(3)));
+if(process.argv.includes('--write')){const s=fs.readFileSync(file,'utf8'),t=s.replace(/\/\*MQ\*\/[\s\S]*?\/\*MQ\*\//,'/*MQ*/'+JSON.stringify(r.map(o=>o.q))+'/*MQ*/');fs.writeFileSync(file,t);console.log('written')}
+console.log(p.errs);await p.done();process.exit(0);

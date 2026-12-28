@@ -384,6 +384,11 @@ uniform vec2 uTileOff;   // v11: pixel offset of this tile inside the full outpu
    caustics 0..1.5, fog banks 0..1). uObjE = per object (texture strength 0..2, gloss -1..1, light passing through 0..1, spare) */
 uniform float uTime;uniform vec4 uLook;uniform float uBed;   /* uBed: 1 = clear shallows (v20), 0 = the plain sandy bed of older scenes */
 uniform vec4 uObjE[16];
+/* v22 own materials (unit 11): one row per object, 2 texels for the base + 9 per layer, written by packMats(). uObjE.w = row + 1, 0 = a built-in material.
+   Only the CUSTOM programs read it (see custOf): the others draw such an object as its nearest built-in material */
+#ifdef CUSTOM
+uniform highp sampler2D uMatT;
+#endif
 uniform vec3 uSub;       // v13 live checkerboard: (stride, phase x, phase y); stride 1 = every pixel
 #ifdef GIGATHER
 layout(location=0) out vec4 fragColor;layout(location=1) out vec4 fragColor2;
@@ -1364,14 +1369,95 @@ float thick(int i,vec3 p,vec3 n,vec3 d){
     else{vec4 h=vec4(q.x,-q.x,q.z,-q.z)*2.*B.y+B.x*(q.y-B.y),g=vec4(d.x,-d.x,d.z,-d.z)*2.*B.y+B.x*d.y;vec4 k=mix(vec4(1e4),max(-h,0.)/max(g,1e-4),step(1e-4,g));
       l=min(min(k.x,k.y),min(k.z,k.w));if(d.y<-1e-4)l=min(l,max(q.y+B.y,0.)/-d.y);}}
   return min(l/max(sqrt(R*X),0.05),6.);}
+#ifdef CUSTOM
+/* ===== v22 own materials: solid patterns =====
+   Every pattern answers the same question: how strong is it at x (0..1), and which way does it rise? x is in cycles of the pattern, fp = pixel size in the
+   same units. U = where between the layer's two colours this spot lies (-1: follow the strength). One noise stack, one cell search, then a few lines per
+   pattern, so ten of them compile as little more than one. Octaves fade out before they reach pixel size; customMat() fades the whole
+   pattern to its own average (measured, see MQ), so distance changes neither brightness nor colour. N = the surface normal in pattern space (tiles only) */
+vec4 pattern(int k,vec3 x,float fp,vec3 N,out float U){
+  U=-1.;vec4 a=vec4(0);
+  if(k<5||k==6||k==9){
+    vec3 st=k==4?vec3(0.7,0.12,0.7):k==3?vec3(0.35,0.5,0.35):k==9?vec3(0.4):k==2?vec3(0.6):k==6?vec3(1.7):vec3(1.);
+    vec3 q=x*st;float f=k==6?1.7:1.,b=0.5;int oc=k<2?4:k==2?3:k==6?1:2;
+    for(int i=ZERO;i<oc;i++){float w=1.-smoothstep(0.2,0.6,fp*f);if(w<=0.)break;vec4 n=snoised(q);
+      if(k==1){float r=sqrt(n.x*n.x+0.0008);n=vec4(0.42-1.7*r,n.yzw*(-1.7*n.x/r));}
+      a+=(b*w)*vec4(n.x,n.yzw*f);q=q*2.07+vec3(1.7,9.2,3.1);f*=2.07;b*=k==1?0.55:0.5;}
+    a.yzw*=st/(k==6?1.7:1.);}
+  if(k==0)return vec4(0.5+1.05*a.x,1.05*a.yzw);
+  if(k==1)return vec4(0.5+0.95*a.x,0.95*a.yzw);
+  if(k==2){float p=3.14159*(0.55*x.x+0.4*x.y-0.25*x.z+2.6*a.x),t=sin(p),r=sqrt(t*t+0.0006);   /* veins: where a bent wave crosses zero */
+    return vec4(1.-r,-t*cos(p)/r*3.14159*(vec3(0.55,0.4,-0.25)+2.6*a.yzw));}
+  if(k==3){   /* strata: beds of random tone, each with finer ones inside */
+    float y=x.y*1.5+a.x*0.9;vec3 gy=vec3(0,1.5,0)+0.9*a.yzw;vec2 V=vec2(0);
+    for(int i=ZERO;i<2;i++){float h=float(i),z=i==0?1.:3.7,Y=y*z+h*4.3,b=floor(Y),t=Y-b,e=max(0.22,min(fp*2.5*z,1.)),s=clamp((t-1.+e)/e,0.,1.),p=hash2(vec2(b,h*7.+3.3)),q=hash2(vec2(b+1.,h*7.+3.3)),w=(i==0?0.72:0.28);
+      if(i==1)w*=1.-smoothstep(0.2,0.6,fp*3.7);
+      V+=vec2(mix(p,q,s*s*(3.-2.*s))-0.5,(q-p)*6.*s*(1.-s)/e*z)*w;}
+    U=clamp(0.5+V.x*1.15,0.,1.);return vec4(0.5+V.x,V.y*gy);}
+  if(k==4){   /* rings: early wood fades slowly into a dark late line, then starts afresh */
+    vec2 c=x.xz+vec2(0.31,0.17);float r=max(length(c),1e-3),R=r*2.4+a.x*1.5,b=floor(R),t=R-b,h=hash2(vec2(b,1.7)),e=max(0.12,min(fp*2.4,0.5)),u=t*t,d=smoothstep(1.,1.-e,t),z=clamp((1.-t)/e,0.,1.);
+    vec3 g=vec3(c.x,0.,c.y)*(2.4/r)+1.5*a.yzw;float A=0.6+0.4*h;U=clamp(u*d*A+0.35*a.x+0.12,0.,1.);
+    return vec4(u*d*A,(2.*t*d-u*6.*z*(1.-z)/e)*A*g);}
+  if(k<8){   /* cells, cracks, spots: the two nearest of the points scattered one to a cube (Worley 1996). The way to the wall between them is plain geometry */
+    if(k==6)x+=0.16*vec3(a.x,a.y*0.2,a.z*0.2);
+    vec3 i=floor(x),f=x-i,r1=vec3(9),r2=vec3(9),id=vec3(0);float d1=99.,d2=99.;
+    for(int j=ZERO;j<27;j++){vec3 o=vec3(j%3,(j/3)%3,j/9)-1.,r=o+0.5+0.43*hash33(i+o+17.)-f;float d=dot(r,r);
+      if(d<d1){d2=d1;r2=r1;d1=d;r1=r;id=i+o;}else if(d<d2){d2=d;r2=r;}}
+    float h=hash3(id+0.5);
+    if(k==7){float l=sqrt(d1),z=1./(0.55+0.4*h);U=fract(h*7.3);return vec4(max(1.-l*z,0.),l*z<1.?r1*z/max(l,1e-3):vec3(0));}
+    vec3 e=r2-r1;e/=max(length(e),1e-4);float d=dot(0.5*(r1+r2),e)*2.4,s=1.-exp(-d*1.3);vec3 g=-e*(2.4*1.3*exp(-d*1.3));
+    if(k==5){U=mix(0.5,h,smoothstep(0.,1.,d/max(2.*fp,1e-4)));return vec4(s,g);}
+    U=1.;return vec4(1.-s,-g);}
+  if(k==8){   /* tiles: how far to the nearest joint, measured along the surface */
+    x-=N*0.03;vec3 b=floor(x),f=x-b-0.5,w=1./sqrt(max(1.-N*N,1e-3)),e=(0.5-abs(f))*w;float s=min(e.x,min(e.y,e.z)),c=mod(b.x+b.y+b.z,2.);
+    U=mix(0.5,c,smoothstep(0.,0.75*fp+1e-4,s));vec3 g=e.x<=s?vec3(-sign(f.x)*w.x,0,0):e.y<=s?vec3(0,-sign(f.y)*w.y,0):vec3(0,0,-sign(f.z)*w.z);
+    return s<0.25?vec4(4.*s,4.*g):vec4(1,0,0,0);}
+  float p=6.28318*(x.y+a.x*1.4);return vec4(0.5+0.5*sin(p),3.14159*cos(p)*(vec3(0,1,0)+1.4*a.yzw));}
+/* the layers of object i's own material over its base, bottom to top. n comes in with the base's relief and leaves with that of the layers */
+void customMat(int i,int row,vec3 p,float fp,inout vec3 n,inout Mat m){
+  vec4 B1=texelFetch(uMatT,ivec2(1,row),0);int nl=int(B1.z+0.5);vec3 G=vec3(0),vs=vec3(0),pp=p-uObjA[i].xyz;float hy=pp.y*B1.w,fill=0.,lost=0.;if(!HQ)fp*=1.5;
+  for(int k=ZERO;k<nl;k++){int c=2+9*k;
+    vec4 r0=texelFetch(uMatT,ivec2(c,row),0),r1=texelFetch(uMatT,ivec2(c+1,row),0),r2=texelFetch(uMatT,ivec2(c+2,row),0),P=texelFetch(uMatT,ivec2(c+3,row),0),
+      A=texelFetch(uMatT,ivec2(c+4,row),0),B=texelFetch(uMatT,ivec2(c+5,row),0),D=texelFetch(uMatT,ivec2(c+6,row),0),E=texelFetch(uMatT,ivec2(c+7,row),0),F=texelFetch(uMatT,ivec2(c+8,row),0);
+    vec3 x=vec3(dot(r0.xyz,pp),dot(r1.xyz,pp),dot(r2.xyz,pp))+vec3(r0.w,r1.w,r2.w),N=normalize(vec3(dot(r0.xyz,gN0),dot(r1.xyz,gN0),dot(r2.xyz,gN0)));
+    float fx=fp*P.y,U,near=1.-smoothstep(0.3,0.75,fx);vec4 q=vec4(0.5,0,0,0);U=0.5;
+    if(near>0.)q=pattern(int(P.x+0.5),x,fx,N,U);
+    /* what of it shows: everything above the threshold, with an edge as soft as asked for, but never sharper than a pixel */
+    float w=max(P.w,0.7*fx*length(q.yzw)),z=clamp((q.x-P.z+w)/(2.*w),0.,1.),v=z*z*(3.-2.*z),dv=3.*z*(1.-z)/max(w,0.07);
+    if(U<0.)U=clamp((q.x-P.z+w)/max(1.-P.z+w,0.05),0.,1.);
+    vec3 g=q.yzw*(dv*(0.4+0.6*q.x)+0.6*v)*near;v=mix(F.z,v,near);U=mix(F.w,U,near);
+    /* where: on tops, sides or undersides, and between two heights; the pattern itself frays the border */
+    float fray=(q.x-0.5)*near,lim=1.;if(E.x!=0.)lim=smoothstep(E.y-0.13,E.y+0.13,(E.x>1.5?1.-2.*abs(gN0.y):gN0.y*E.x)+0.35*fray);
+    lim*=smoothstep(E.z-0.1,E.z+0.1,hy+0.3*fray)*(1.-smoothstep(E.w-0.1,E.w+0.1,hy+0.3*fray));
+    int ms=int(abs(F.y)+0.5);if(ms>0){float o=ms==1?vs.x:ms==2?vs.y:vs.z;lim*=F.y>0.?o:1.-o;}
+    v*=lim;if(k==0)vs.x=v;else if(k==1)vs.y=v;else vs.z=v;v*=D.w;if(v<=0.002)continue;
+    vec3 col=mix(A.rgb,B.rgb,U);float ac=v*A.w,sh=B.w,rt=sh>0.?mix(0.6,0.03,sh*(2.-sh)):mix(0.6,1.,-sh);int bl=int(F.x+0.5);bool paint=bl==0&&A.w>0.;
+    /* mix lays a new skin over what is there: its shine, metal and relief go with the colour. Multiply and add only stain it */
+    if(paint){m.alb=mix(m.alb,col,ac);m.f0=mix(m.f0,mix(vec3(0.04),col,D.y),ac);m.metal=mix(m.metal,D.y,ac);m.rough=mix(m.rough,rt,ac);m.emit*=1.-ac;gCav=mix(gCav,1.,ac*0.7);fill=max(fill,ac);}
+    else{vec3 t=bl==1?mix(vec3(1),col,ac):vec3(1);m.alb*=t;m.f0*=mix(vec3(1),t,m.metal);
+      if(bl==2){m.alb=min(m.alb+col*ac,vec3(0.95));m.f0=min(m.f0+col*(ac*m.metal),vec3(0.97));}
+      m.rough=mix(m.rough,rt,v*abs(sh));float me=v*D.y;m.f0=mix(m.f0,m.alb,me*(1.-m.metal));m.metal=mix(m.metal,1.,me);}
+    m.emit+=col*(D.z*v);
+    float bu=D.x*lim*D.w;G+=(r0.xyz*g.x+r1.xyz*g.y+r2.xyz*g.z)*bu;lost+=bu*bu*P.y*P.y*(1.-near);gCav*=1.-0.55*clamp(-bu*P.y*2.5,0.,1.)*v;}
+  if(fill>0.5&&m.kind>6)m.kind=4;else if(m.kind==7)m.metal=1.;   /* under a coat of paint glass, ice and leaves are no longer see-through */
+  n=normalize(mix(n,gN0,fill*0.6));if(dot(G,G)>0.)bump(n,G);
+  m.rough=clamp(sqrt(m.rough*m.rough+min(lost*0.5,0.12)),0.012,1.);}
+#endif
 Mat getMat(int id,vec3 p,inout vec3 n){
   Mat m;m.metal=0.;m.rough=0.85;m.emit=vec3(0);m.f0=vec3(0.04);m.kind=-1;gCav=1.;gN0=n;
   if(id<=0){float g;m.alb=terrainAlbedo(p,n,g);m.f0=vec3(0.035);m.rough=mix(0.9,0.25,g);
     if(uWaterOn==1)m.alb*=1.-0.35*smoothstep(0.5,1.,g);   /* wet sand and rock are darker */
     landRelief(p,n,m);return m;}
-  int i=id-1;vec4 C=uObjC[i];vec3 col=C.rgb;int mt=int(C.w+.5);m.kind=mt;float sc=max(uObjB[i].x,1.);
+  int i=id-1;vec4 C=uObjC[i];vec3 col=C.rgb;int mt=int(C.w+.5);
+#ifdef CUSTOM
+  int row=int(uObjE[i].w+0.5)-1;vec4 B0=vec4(0);if(row>=0){B0=texelFetch(uMatT,ivec2(0,row),0);col=B0.rgb;mt=B0.w<0.?14:int(B0.w+0.5);}
+#endif
+  m.kind=mt;float sc=max(uObjB[i].x,1.);
   vec3 q=p-uObjA[i].xyz,R=uObjB[i].xyz;if(R.z<=0.)R.z=R.y;float tx=uObjE[i].x,cr=cos(uObjB[i].w),sr=sin(uObjB[i].w);mat2 ro=mat2(cr,sr,-sr,cr);q.xz=ro*q.xz;   /* q: in the object's own frame, so its grain moves with it */
   float d=length(p-uCamPos),fp=max(d*2.*tan(uFov*0.5)/uRes.y,1e-4)*inversesqrt(max(dot(n,uCamPos-p)/max(d,1e-3),0.12));
+#ifdef CUSTOM
+  if(mt==14){m.kind=4;tx=0.;}
+#endif
   float mn=min(R.x,min(R.y,R.z)),L=max(mn,0.3);if(mt==9)L=max(R.x*0.5,0.3);if(L>14.)L=14.*pow(L/14.,0.6);   /* grain follows the size of the object, big ones less than in proportion */
   bool bark=mt==9&&length(q.xz)<R.x*0.2&&q.y<-R.y*0.05;float big=max(1.,28./sc);
   /* 1. the large pattern of the material */
@@ -1385,6 +1471,9 @@ Mat getMat(int id,vec3 p,inout vec3 n){
   if(tx>0.&&mt!=7&&mt!=8){g=relief(q*(G.x/L)*str,G.x/L,fp,vec2(G.y*tx,G.z),mt==9?vec2(0.45,0.8):vec2(0.5,0.72),G.w,mt==1||mt==2||mt>9?3:mt==3?4:5,H,lost)*str;}
   float h=H*tx;
   /* 3. what each material makes of them */
+#ifdef CUSTOM
+  if(mt==14){vec4 b1=texelFetch(uMatT,ivec2(1,row),0);m.alb=col;m.rough=b1.x;m.metal=b1.y;m.f0=mix(vec3(0.04),col,b1.y);}else   /* a plain base: colour, shine, metal */
+#endif
   if(mt==0){m.alb=col*(0.88+0.275*b.x)*(1.+0.36*h);m.rough=0.92-0.3*min(tx,1.)*smoothstep(0.,0.6,H);
     /* pits where the grain dips, and a few long cracks */
     float pit=smoothstep(-0.24,-0.5,H)*min(tx,1.5),w=max(0.012,fp*length(b.yzw)*0.8),ck=(1.-smoothstep(w*0.3,w,abs(b.x+0.05*H+0.06)))*(0.012/w)*min(tx,1.)*smoothstep(-0.1,0.25,sin(dot(q,vec3(1.3,0.9,-1.1))/L*1.4));
@@ -1422,6 +1511,9 @@ Mat getMat(int id,vec3 p,inout vec3 n){
       m.alb=mix(m.alb,vec3(0.32,0.3,0.27),gt*0.85)*(1.+0.06*tx*(r1-0.5));m.rough=mix(0.045+0.045*tx*r2,0.28,gt);gCav=1.-0.5*gt;
       g=(vec3(r1,r2,fract(r1*7.3))-0.5)*0.012*tx;g.xz=ro*g.xz;}}
   if(tx>0.&&mt!=7){g.xz=g.xz*ro;bump(n,g);m.rough=sqrt(m.rough*m.rough+min(lost*0.35,0.15)*(m.metal>0.5?0.3:1.));}
+#ifdef CUSTOM
+  if(row>=0)customMat(i,row,p,fp*gFpK,n,m);
+#endif
   float gl=uObjE[i].y;if(gl!=0.&&mt!=7)m.rough=gl>0.?mix(m.rough,min(m.rough,0.03),gl*(2.-gl)):mix(m.rough,1.,-gl*0.75);
   return m;
 }
@@ -2015,6 +2107,17 @@ void main(){
   if(tw<(h.y>-0.5?h.x:1e9)){fragColor=vec4(ro+rd*tw,-2.);return;}
   if(h.y>-0.5)fragColor=vec4(ro+rd*h.x,h.y);else fragColor=vec4(ro+rd*1000.,-1.);
 }
+#elif defined(MATBALL)
+/* v22 the picture of a material: object 0 (a ball) lit by the sun, a sky and a dark floor. Same getMat, same highlight and reflection fits as the renderer */
+void main(){ZERO=min(uFrame,0);vec2 uv=(2.*gl_FragCoord.xy-uRes)/uRes.y;vec3 ro=uCamPos,rd=normalize(uCamMat*vec3(uv*tan(uFov*0.5),1.));float R=uObjB[0].x;
+  vec3 oc=ro-uObjA[0].xyz;float b=dot(oc,rd),h=b*b-dot(oc,oc)+R*R;if(h<0.){fragColor=vec4(0);return;}
+  float t=-b-sqrt(h);vec3 p=ro+rd*t,n=normalize(p-uObjA[0].xyz),gn=n;Mat m=getMat(1,p,n);float nv=clamp(dot(n,-rd),0.,1.),dl=clamp(dot(n,uSunDir),0.,1.)*clamp(1.+6.*dot(gn,uSunDir),0.,1.);
+  vec3 r=reflect(rd,n),E=envBRDF(m.f0,m.rough,nv),am=mix(vec3(0.16,0.15,0.14),vec3(0.62,0.7,0.82),0.5+0.5*n.y),
+    ev=mix(vec3(0.10,0.09,0.085),mix(vec3(1.0,0.95,0.88),vec3(0.28,0.42,0.72),smoothstep(0.,0.8,r.y)),smoothstep(-0.12-0.6*m.rough,0.12+0.6*m.rough,r.y))+vec3(1.4)*smoothstep(0.86-0.3*m.rough,0.92+0.08*m.rough,dot(r,normalize(vec3(0.75,0.45,0.5))))*(1.-m.rough);
+  vec3 c=m.alb*(am*0.75*gCav+uSunCol*dl)*(1.-m.metal)*(1.-E)+E*ev+specLight(m,n,rd,uSunDir,uSunCol,0.05,1.)*step(0.,dot(gn,uSunDir))+m.emit;
+  if(m.kind==7)c+=(1.-E)*m.alb*mix(vec3(0.75,0.85,1.),vec3(0.2),smoothstep(-0.1,0.1,dot(gn,uCamMat[1])));
+  if(m.kind>9)c+=m.alb*uSunCol*0.25*pow(1.-nv,2.);
+  fragColor=vec4(c,1);}
 #elif defined(BAKE)
 // writes one layer of the terrain cache: texel centre -> world xz, full height function at the layer's octave count
 // v12: in the outer band of the layer (where bakedH hands over to the next layer) the texel holds the same blend
@@ -2467,7 +2570,7 @@ const sceneSrc=d=>'#version 300 es\n'+d.split(' ').map(k=>'#define '+k.replace('
    and is used as long as the scene needs nothing more (specFits); the full one is built once the view is done, or at once when it is needed.
    f: mats, types = bit masks of object materials and shapes in use; lights, water, vol, cirrus, stars, rim, gully, dof = 1 when in use. */
 const SPEC_BITS=['lights','water','vol','cirrus','stars','rim','gully','dof'];
-function specNow(){const f={mats:0,types:0,lights:PK.nLt?1:0,water:S.water.on?1:0,vol:S.sky.cloudVol?1:0,cirrus:S.sky.cirrus>0?1:0,stars:S.sky.stars>0?1:0,rim:S.lens?.rim>0?1:0,gully:S.terrain.gully>0?1:0,dof:S.cam.aperture>0?1:0};
+function specNow(){const f={mats:0,types:0,lights:PK.nLt?1:0,water:S.water.on?1:0,vol:S.sky.cloudVol?1:0,cirrus:S.sky.cirrus>0?1:0,stars:S.sky.stars>0?1:0,rim:S.lens?.rim>0?1:0,gully:S.terrain.gully>0?1:0,dof:S.cam.aperture>0?1:0,cust:PK.nCust?1:0};
   for(const o of PK.objs){f.mats|=1<<o.mat;f.types|=1<<(TYPES[o.type]??0)}return f}
 function specSrc(d,f){let s=sceneSrc(d);const no=(re,v)=>{s=s.replace(re,v)},M=f.mats|f.mats>>9&1;   /* (a tree's bark counts as stone) */
   for(let k=0;k<=12;k++)if(!(M>>k&1)){no(new RegExp('\\b(mt|m\\.kind)=='+k+'\\b','g'),'false');no(new RegExp('\\bmt!='+k+'\\b','g'),'true')}
@@ -2477,8 +2580,8 @@ function specSrc(d,f){let s=sceneSrc(d);const no=(re,v)=>{s=s.replace(re,v)},M=f
   zero(f.lights,'uLightCount','int');zero(f.water,'uWaterOn','int');zero(f.vol,'uCloudVol','int');zero(f.cirrus,'uCirrus','float');zero(f.stars,'uStars','float');zero(f.dof,'uAperture','float');
   if(!f.lights)no(/<uLightCount\b/g,'<0');if(!f.rim)no(/uLook\.y>0\./g,'false');if(!f.gully)no(/uGully\.x>0\./g,'false');
   return s}
-let P_SPEC=null,specF=null;const makeSpec=()=>{specF=specNow();P_SPEC=prog('renderer',[specSrc('REFINE BAKED',specF)]);P_ALL.push(P_SPEC);P_MAIN[0]=P_SPEC};
-const specFits=()=>{if(!P_SPEC||!P_SPEC.prog||P_SPEC.st<0)return false;const f=specNow();return !(f.mats&~specF.mats)&&!(f.types&~specF.types)&&SPEC_BITS.every(k=>f[k]<=specF[k])};
+let P_SPEC=null,specF=null;const makeSpec=()=>{specF=specNow();P_SPEC=prog('renderer',[specSrc('REFINE BAKED'+(specF.cust?' CUSTOM':''),specF)]);P_ALL.push(P_SPEC);P_MAIN[0]=P_SPEC};
+const specFits=()=>{if(!P_SPEC||!P_SPEC.prog||P_SPEC.st<0)return false;const f=specNow();return !(f.mats&~specF.mats)&&!(f.types&~specF.types)&&f.cust===specF.cust&&SPEC_BITS.every(k=>f[k]<=specF[k])};
 const isLite=i=>{if(i===1&&!LITE){LITE=true;toast('Running the lighter renderer on this graphics card (no reflections or light shafts)')}};
 const P_BAKE=prog('terrain cache',[sceneSrc('BAKE LITE')],noF),
   P_LIVEB=prog('live renderer',[sceneSrc('LIVE LITE BAKED')],noF),
@@ -2514,7 +2617,17 @@ function startBuilds(){let n=0;for(const P of P_ALL)if(P.st===1)n++;if(!PK)retur
   for(const P of P_SOON)if(P.st===0){if(n>=PAR)return;build(P);n++}}
 const boot={pic:false,main:()=>P_MAIN.every(P=>P.st===2||P.st<0),frac:()=>P_MAIN.filter(P=>P.st===2||P.st<0).length/P_MAIN.length};   // pic: a picture is on screen
 const bakeWanted=()=>!off(P_BAKE)&&S.render.bake!==false,bakeOn=o=>!!(bakeOK&&!(o&&o.noBake)&&S.render.bake!==false);
-const pickProg=(B,G,baked)=>baked&&!off(B)?B:G,sceneProg=(q,baked)=>q?(baked&&specFits()?P_SPEC:pickProg(P_SCENEB,P_SCENE,baked)):pickProg(P_LIVEB,P_LIVE,baked);
+const pickProg=(B,G,baked)=>baked&&!off(B)?B:G;let sceneProg=(q,baked)=>q?(baked&&specFits()?P_SPEC:pickProg(P_SCENEB,P_SCENE,baked)):pickProg(P_LIVEB,P_LIVE,baked);
+/* v22 own materials: the programs that draw them are twins of the usual ones with CUSTOM defined, built in the background when the Object lab opens on an object or
+   a scene has such a material. Scenes without one never touch them, so they look and cost what they did. Until a twin is ready, or if it can't be built, the usual
+   program draws the object as its nearest built-in material (o.mat). The dragged slider never gets here: layers are numbers in a texture, not code. */
+const TWINS=new Map([['live',P_LIVEB,'LIVE LITE BAKED'],['live',P_LIVE,'LIVE LITE'],['full',P_SCENEB,'REFINE BAKED'],['full',P_SCENE,'REFINE']].map(([n,P,d])=>
+  [P,prog('own materials ('+n+')',[sceneSrc(d+' CUSTOM'),...(n==='full'?[sceneSrc('REFINE LITE'+(d.includes('BAKED')?' BAKED':'')+' CUSTOM')]:[])],{off:P.st<0,onUse:()=>{markDirty()}})]));
+const P_BALL=prog('material pictures',[sceneSrc('LIVE LITE CUSTOM MATBALL')]);
+P_ALL.push(...TWINS.values(),P_BALL);
+const wantTwins=()=>{for(const P of [P_LIVEB,P_SCENEB]){const T=TWINS.get(off(P)?(P===P_LIVEB?P_LIVE:P_SCENE):P);if(T.st===0){build(T);return}if(T.st===1)return}};   /* one at a time, moving frames first */
+const twinsReady=()=>[P_LIVEB,P_SCENEB].every(P=>{const T=TWINS.get(off(P)?(P===P_LIVEB?P_LIVE:P_SCENE):P);return ok(T)||off(T)});
+const plainProg=sceneProg;sceneProg=(q,baked)=>{const P=plainProg(q,baked);if(!PK.nCust||P===P_SPEC)return P;const T=TWINS.get(P);if(T.st===2&&(T.used||can(T)))return T;if(T.st===0&&!P_ALL.some(X=>X.st===1))build(T);return P};
 const vao=gl.createVertexArray();gl.bindVertexArray(vao);
 function U(p,n){let l=p.loc[n];if(l===undefined)l=p.loc[n]=gl.getUniformLocation(p.prog,n);return l}
 
@@ -2728,12 +2841,81 @@ function derived(){
   return {dir,col,disc,size,zen,hor,night:1-day,lvl};
 }
 function camBasis(c){const cp=Math.cos(c.pitch),f=[Math.sin(c.yaw)*cp,Math.sin(c.pitch),-Math.cos(c.yaw)*cp];const r=norm(cross(f,[0,1,0]));const u=cross(r,f);return {f,r,u}}
+/* ---------------- v22 own materials: the numbers behind them ----------------
+   o.cm = {n:name, id:its entry in the library, base:-1 plain or a number in MATS, rough, metal (plain only), layers:[up to 3, bottom first]}. Every object carries its own copy, so
+   undo, duplicate, autosave and Copy scene need nothing special and editing one object never changes another. The base's colour, texture and gloss are the
+   object's own (o.color, o.tex, o.gloss); o.mat is the nearest built-in, for programs and older versions that don't know o.cm.
+   A layer: p pattern, size 0..1, st stretch -1..1, tilt, turn (degrees), seed, amt strength, cover (share of the surface), soft; a, b colours; mode 0 mix, 1 multiply, 2 add;
+   mask 0 or +-(layer + 1): only inside / around that lower layer; col, bump -1..1, shine -1..1, metal, glow: what it drives; on 0 everywhere, 1 tops, 2 sides, 3 undersides, steep 0..1;
+   lo, hi: height range 0..1; world 1 = one pattern through all objects. MQ: 17 quantiles of each pattern's strength, then its mean U (tools/matcal.mjs), so "cover" is a true share */
+const PATS=[['noise','Soft noise'],['ridge','Ridges'],['marble','Marble'],['strata','Strata'],['wood','Wood'],['cells','Cells'],['cracks','Cracks'],['spots','Spots'],['tiles','Tiles'],['waves','Waves']];
+const MT_W=32,NLAY=3;
+const LAY0={p:0,size:.5,st:0,tilt:0,turn:0,seed:0,amt:1,cover:.5,soft:.2,a:'#6d6a52',b:'#8f8b6a',mode:0,mask:0,col:1,bump:.3,shine:-.4,metal:0,glow:0,on:0,steep:.5,lo:0,hi:1,world:0};
+const MQ=/*MQ*/[[-0.048,0.248,0.315,0.36,0.394,0.424,0.45,0.475,0.499,0.524,0.548,0.575,0.605,0.64,0.685,0.753,1.054,0],[-0.127,0.27,0.358,0.416,0.46,0.496,0.528,0.556,0.582,0.607,0.631,0.654,0.677,0.701,0.729,0.762,0.842,0],[0,0.005,0.019,0.043,0.076,0.118,0.169,0.228,0.294,0.366,0.445,0.53,0.617,0.709,0.803,0.899,0.975,0],[0.045,0.21,0.267,0.302,0.337,0.377,0.406,0.455,0.489,0.54,0.577,0.634,0.692,0.725,0.777,0.833,0.971,0.511],[0,0.003,0.011,0.024,0.042,0.066,0.095,0.129,0.167,0.211,0.259,0.31,0.366,0.426,0.487,0.567,0.772,0.339],[0,0.034,0.069,0.104,0.14,0.176,0.214,0.252,0.291,0.332,0.375,0.42,0.469,0.522,0.583,0.662,0.872,0.433],[0.129,0.337,0.416,0.478,0.531,0.58,0.625,0.667,0.708,0.747,0.786,0.823,0.859,0.896,0.931,0.966,1,1],[0,0,0,0.038,0.1,0.153,0.201,0.245,0.287,0.329,0.372,0.416,0.463,0.517,0.58,0.668,0.934,0.471],[0,0.054,0.11,0.169,0.229,0.295,0.364,0.437,0.517,0.603,0.696,0.801,0.92,1,1,1,1,0.5],[0,0.01,0.038,0.084,0.146,0.223,0.308,0.403,0.5,0.598,0.691,0.777,0.853,0.915,0.962,0.99,1,0]]/*MQ*/;
+/* threshold and edge width of a layer, and the averages it fades to in the distance */
+function layEdge(l){const Q=MQ[l.p]||MQ[0],q=t=>{t=clamp(t,0,1)*16;const i=Math.min(15,Math.floor(t));return lerp(Q[i],Q[i+1],t-i)},w=.004+.5*l.soft*l.soft*(q(.95)-q(.05)),c=l.cover;
+  const th=c>=.995?Q[0]-w-.01:c<=.005?Q[16]+w+.01:q(1-c);let v=0,u=0;for(let i=0;i<64;i++){const r=q((i+.5)/64),z=clamp((r-th+w)/(2*w),0,1),s=z*z*(3-2*z);v+=s/64;u+=s*clamp((r-th+w)/Math.max(1-th+w,.05),0,1)/64}
+  return {th,w,v,u:[3,4,5,6,7,8].includes(l.p)?Q[17]:u/Math.max(v,1e-4)}}
+function packMat(o,row,T){const m=o.cm,at=(t,a)=>T.set(a,(row*MT_W+t)*4),R=o.size.slice();if(!(R[2]>0))R[2]=R[1];
+  const base=hex2lin(o.color),L0=Math.max(Math.min(...R),.3),L=L0>14?14*Math.pow(L0/14,.6):L0;
+  at(0,[...base,m.base]);at(1,[m.rough??.6,m.metal??0,Math.min(m.layers.length,NLAY),1/Math.max(o.type==='torus'?o.size[0]+o.size[1]:o.size[1],.01)]);
+  m.layers.slice(0,NLAY).forEach((l0,k)=>{const l={...LAY0,...l0},t=2+9*k,f=.35*Math.pow(26,1-l.size)/(l.world?14:L),ky=Math.pow(8,-l.st),fm=f*Math.max(1,ky),E=layEdge(l);
+    /* object space -> turn about y, tilt about x, stretch along y */
+    const c=Math.cos(o.rot*D2R),s=Math.sin(o.rot*D2R),O=l.world?[[1,0,0],[0,1,0],[0,0,1]]:[[c,0,-s],[0,1,0],[s,0,c]],ct=Math.cos(l.turn*D2R),st=Math.sin(l.turn*D2R),cx=Math.cos(l.tilt*D2R),sx=Math.sin(l.tilt*D2R);
+    const A=[[ct,0,-st],[sx*st,cx,sx*ct],[cx*st,-sx,cx*ct]],F=[f,f*ky,f],off=[l.seed*3.17%19,l.seed*5.71%23,l.seed*2.39%17];if(l.p===4)off.fill(0);
+    for(let i=0;i<3;i++){const r=[0,1,2].map(j=>F[i]*(A[i][0]*O[0][j]+A[i][1]*O[1][j]+A[i][2]*O[2][j]));at(t+i,[...r,off[i]+(l.world?dot(r,o.pos):0)])}
+    at(t+3,[l.p,fm,E.th,E.w]);at(t+4,[...hex2lin(l.a),l.col]);at(t+5,[...hex2lin(l.b),l.shine]);at(t+6,[l.bump*BUMPK[l.p]/fm,l.metal,l.glow*5,l.amt]);
+    at(t+7,[l.on===1?1:l.on===2?2:l.on===3?-1:0,l.on===2?lerp(-.7,.9,l.steep):lerp(-.5,.95,l.steep),l.lo<=.005?-9:l.lo*2-1,l.hi>=.995?9:l.hi*2-1]);
+    at(t+8,[l.mode,Math.abs(l.mask)<=k?l.mask:0,E.v,E.u])})}
+const BUMPK=[.3,.16,.07,.22,.12,.2,.2,.24,.06,.09];
+/* what such a material looks like from far away: c = average colour, e = its glow, m = share of metal. For bounce light, mirrors and the stand-in */
+function matLook(o){const m=o.cm;let c=hex2lin(o.color),e=[0,0,0],me=m.base<0?m.metal||0:m.base===2||m.base===3?1:0;if(m.base===6){e=c.map(v=>v*1.2);c=[.03,.03,.03]}else if(m.base===8)c=c.map(v=>(v+.7)/2);else if(m.base===1)c=c.map(v=>v*.85);
+  const vs=[];m.layers.slice(0,NLAY).forEach((l0,k)=>{const l={...LAY0,...l0},E=layEdge(l);let v=E.v*Math.min(1,Math.max(0,l.hi-l.lo))*(l.on===0?1:l.on===2?lerp(.85,.2,l.steep):lerp(.75,.08,l.steep));
+    const j=Math.abs(l.mask)-1;if(j>=0&&j<k)v*=l.mask>0?vs[j]:1-vs[j];vs.push(v);v*=l.amt;const a=hex2lin(l.a),b=hex2lin(l.b),k2=a.map((x,i)=>lerp(x,b[i],E.u)),w=v*l.col;
+    if(l.mode===0){c=c.map((x,i)=>lerp(x,k2[i],w));if(l.col>0){me=lerp(me,l.metal,w);e=e.map(x=>x*(1-w))}}else if(l.mode===1)c=c.map((x,i)=>x*lerp(1,k2[i],w));else c=c.map((x,i)=>Math.min(.95,x+k2[i]*w));
+    e=e.map((x,i)=>x+k2[i]*l.glow*5*v)});
+  return {c:[...c,o.mat],e,m:me}}
+/* the nearest built-in: decides shadows through glass and ice, light through wax, mirrors in water, and stands in until the twins are built */
+const standIn=m=>m.base>=0?m.base:(m.metal||0)>.6?((m.rough??.6)<.06?2:3):4;
+/* ready-made ones: n name, c the base's colour, cm as above */
+const OWN=/*OWN*/[
+ {n:'Mossy rock',c:'#857d73',cm:{base:0,layers:[{p:6,size:.62,seed:2,cover:.1,soft:.3,a:'#3a342e',b:'#15120f',bump:-.8,shine:-.7},{p:0,size:.42,seed:5,cover:.72,soft:.3,a:'#39451a',b:'#8c9c3a',bump:.75,shine:-.8,on:1,steep:.42}]}},
+ {n:'Snow cap',c:'#6d7076',cm:{base:0,layers:[{p:3,size:.45,seed:3,cover:1,soft:.5,a:'#8f8f95',b:'#ffffff',mode:1,bump:.5,shine:0,tilt:12},{p:0,size:.6,seed:1,cover:.96,soft:.5,a:'#cfdcec',b:'#ffffff',bump:.25,shine:-.25,on:1,steep:.55}]}},
+ {n:'Rusted iron',c:'#a3a6a9',cm:{base:-1,rough:.24,metal:1,layers:[{p:0,size:.3,seed:4,st:.5,cover:.6,soft:.8,a:'#8f8a86',b:'#ffffff',mode:1,amt:.6,bump:.08,shine:-.35},{p:0,size:.55,seed:9,cover:.6,soft:.22,a:'#3a180c',b:'#c4672c',bump:.7,shine:-.9},{p:0,size:.25,seed:3,cover:.4,soft:.4,a:'#6e2f16',b:'#32140b',mask:2,amt:.85,bump:-.8,shine:-.9}]}},
+ {n:'Malachite',c:'#0d6b4b',cm:{base:-1,rough:.07,metal:0,layers:[{p:4,size:.36,seed:2,st:.35,tilt:64,turn:30,cover:1,soft:.4,a:'#04402c',b:'#7be3b4',bump:0,shine:.75},{p:0,size:.75,seed:7,cover:.5,soft:.9,a:'#ffffff',b:'#3f8f70',mode:1,amt:.7,bump:0,shine:0}]}},
+ {n:'Oak',c:'#b98450',cm:{base:-1,rough:.42,metal:0,layers:[{p:4,size:.5,seed:1,tilt:78,turn:12,cover:1,soft:.5,a:'#cf9c63',b:'#6b3d1a',bump:.35,shine:.1},{p:1,size:.22,seed:6,st:1,tilt:78,turn:12,cover:.5,soft:1,a:'#ffffff',b:'#a87a52',mode:1,amt:.6,bump:-.2,shine:-.15}]}},
+ {n:'Celadon glaze',c:'#5fa394',cm:{base:-1,rough:.03,metal:0,layers:[{p:0,size:.7,seed:3,st:.6,cover:.5,soft:1,a:'#6fae9f',b:'#2c6f6a',amt:.8,bump:.1,shine:.95},{p:6,size:.34,seed:8,cover:.05,soft:.25,a:'#254a44',b:'#1c3733',amt:.7,bump:-.12,shine:.9},{p:0,size:.4,seed:5,cover:1,soft:.3,a:'#a97b58',b:'#c79a74',bump:.2,shine:-.6,hi:.2}]}},
+ {n:'Desert mud',c:'#b48d64',cm:{base:-1,rough:.95,metal:0,layers:[{p:0,size:.5,seed:4,cover:.5,soft:1,a:'#a87f57',b:'#cda980',bump:.35,shine:-.8},{p:6,size:.6,seed:1,cover:.17,soft:.22,a:'#6b4c33',b:'#24170f',bump:-1,shine:-.9}]}},
+ {n:'Circuit',c:'#0b1519',cm:{base:-1,rough:.2,metal:.2,layers:[{p:8,size:.4,seed:0,cover:.88,soft:.12,a:'#0e2228',b:'#17404a',bump:.3,shine:.5,metal:.3},{p:0,size:.6,seed:2,cover:.62,soft:.35,a:'#0068d8',b:'#18e0b0',mask:-1,bump:0,shine:.4,glow:.55},{p:7,size:.4,seed:6,cover:.05,soft:.2,a:'#ff5a10',b:'#ff9a30',mask:1,bump:.2,shine:.4,glow:.35}]}},
+ {n:'Dragon scales',c:'#c79a3c',cm:{base:-1,rough:.2,metal:1,layers:[{p:5,size:.42,seed:3,cover:.84,soft:.35,a:'#0a3a3c',b:'#2f9a68',bump:1,shine:.45,metal:.35},{p:0,size:.75,seed:5,cover:.5,soft:.9,a:'#ffffff',b:'#5a7fa8',mode:1,amt:.7,bump:0,shine:0}]}},
+ {n:'Terrazzo',c:'#ece5d8',cm:{base:-1,rough:.08,metal:0,layers:[{p:5,size:.38,seed:1,cover:.36,soft:.06,a:'#c4583a',b:'#2d5a60',bump:0,shine:.7},{p:5,size:.24,seed:8,cover:.26,soft:.06,a:'#dba53c',b:'#3a393b',bump:0,shine:.7}]}},
+ {n:'Kintsugi',c:'#18222d',cm:{base:-1,rough:.035,metal:0,layers:[{p:0,size:.6,seed:2,cover:.4,soft:1,a:'#1a2733',b:'#2f4a58',amt:.7,bump:0,shine:.92},{p:6,size:.72,seed:5,cover:.06,soft:.1,a:'#d9962e',b:'#ffcf6b',bump:.5,shine:.55,metal:1}]}},
+ {n:'Canyon',c:'#b5653a',cm:{base:-1,rough:.9,metal:0,layers:[{p:3,size:.42,seed:4,cover:1,soft:.5,a:'#8a3a1f',b:'#ecb886',bump:1,shine:-.7,world:1},{p:0,size:.3,seed:7,cover:.5,soft:.9,a:'#ffffff',b:'#b08a74',mode:1,bump:.45,shine:-.8}]}},
+ {n:'Ember',c:'#2a2422',cm:{base:0,layers:[{p:6,size:.6,seed:3,cover:.17,soft:.75,a:'#b01000',b:'#ff7a18',bump:-.7,shine:-.3,glow:.75},{p:1,size:.4,seed:2,cover:.5,soft:.8,a:'#ffffff',b:'#7a7270',mode:1,bump:.5,shine:-.6,mask:-1}]}},
+ {n:'Verdigris',c:'#c9743e',cm:{base:-1,rough:.16,metal:1,layers:[{p:0,size:.5,seed:11,cover:.5,soft:.45,a:'#2f7d6c',b:'#8fd6bd',bump:.35,shine:-.7},{p:2,size:.4,seed:4,st:.5,cover:.2,soft:.6,a:'#1f5a50',b:'#174840',mask:1,amt:.6,bump:-.2,shine:-.7}]}},
+ {n:'Candy swirl',c:'#ffffff',cm:{base:-1,rough:.04,metal:0,layers:[{p:9,size:.72,seed:2,turn:20,tilt:35,cover:.5,soft:.06,a:'#d3122f',b:'#ff3a55',bump:.1,shine:.92}]}},
+ {n:'Toadstool',c:'#b3150f',cm:{base:-1,rough:.12,metal:0,layers:[{p:0,size:.7,seed:3,cover:.5,soft:1,a:'#d02a14',b:'#8a0d0c',amt:.8,bump:.1,shine:.7},{p:7,size:.55,seed:5,cover:.2,soft:.15,a:'#efe6d2',b:'#fffaf0',bump:.9,shine:-.5}]}}
+]/*OWN*/.map(m=>({...m,id:'own:'+m.n,cm:{...m.cm,n:m.n}}));
+/* the picture of a material, always under the same light: null until its little program is there */
+const ballT={};
+function ballPic(m,px=92){if(P_BALL.st===0)build(P_BALL);if(!ok(P_BALL))return null;P_BALL.used=true;const o={uid:-1,type:'sphere',pos:[0,0,0],size:[10,10,10],rot:0,mat:m.cm?standIn(m.cm):m.mat,color:m.c,mode:0,blend:1,tex:m.tex,gloss:m.gloss,through:m.through,...(m.cm?{cm:m.cm}:{})},N=px*2;
+  const bk=S.objects,sun=S.sun,pk=PK;let px8;try{S.objects=[o];S.sun={...sun,az:62,el:42,intensity:2.6,color:'#fff4e6'};repack();
+    if(!ballT.a||ballT.a.w!==N){freeTarget(ballT.a);freeTarget(ballT.b);ballT.a=makeTarget(N,N);ballT.b=makeTarget(px,px,[gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE])}
+    const cam={pos:[0,3.5,29],yaw:0,pitch:-.12,fov:42,aperture:0,focus:100};gl.bindFramebuffer(gl.FRAMEBUFFER,ballT.a.f);gl.viewport(0,0,N,N);gl.useProgram(P_BALL.prog);setUniforms(P_BALL,{res:[N,N],cam,frame:0,hideSel:true});gl.drawArrays(gl.TRIANGLES,0,3);
+    const f=new Float32Array(N*N*4);gl.readPixels(0,0,N,N,gl.RGBA,gl.FLOAT,f);px8=f}finally{S.objects=bk;S.sun=sun;PK=pk}
+  const c=document.createElement('canvas');c.width=c.height=px;const x=c.getContext('2d'),id=x.createImageData(px,px),q=v=>255*Math.pow(clamp(v*(2.51*v+.03)/(v*(2.43*v+.59)+.14),0,1),1/2.2);
+  for(let j=0;j<px;j++)for(let i=0;i<px;i++){const s=[0,0,0];let a=0;for(let v=0;v<2;v++)for(let u=0;u<2;u++){const k=((N-1-2*j-v)*N+2*i+u)*4;if(px8[k+3]>0){a+=.25;for(let e=0;e<3;e++)s[e]+=q(px8[k+e]*.8)}}
+    const k=(j*px+i)*4;for(let e=0;e<3;e++)id.data[k+e]=a?s[e]/(4*a):0;id.data[k+3]=255*a}
+  x.putImageData(id,0,0);return c.toDataURL('image/png')}
+let matTex=null,matUp=null;
+function bindMats(p){gl.activeTexture(gl.TEXTURE11);if(!matTex){matTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,matTex);gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA32F,MT_W,16);for(const k of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,k,gl.NEAREST)}
+  else gl.bindTexture(gl.TEXTURE_2D,matTex);if(matUp!==PK.mats){gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,MT_W,16,gl.RGBA,gl.FLOAT,PK.mats);matUp=PK.mats}gl.uniform1i(U(p,'uMatT'),11)}
 function packObjects(){
   const objs=S.objects.filter(isSdf),mts=S.objects.filter(o=>o.type==='mountain'),lts=S.objects.filter(o=>o.type==='light');
-  const A=new Float32Array(64),B=new Float32Array(64),C=new Float32Array(64),Dd=new Float32Array(64),E=new Float32Array(64),M=new Float32Array(16),LA=new Float32Array(16),LB=new Float32Array(16);
+  const A=new Float32Array(64),B=new Float32Array(64),C=new Float32Array(64),Dd=new Float32Array(64),E=new Float32Array(64),M=new Float32Array(16),mats=new Float32Array(MT_W*64);let nCust=0;const LA=new Float32Array(16),LB=new Float32Array(16);
   let maxH=0;
   objs.forEach((o,i)=>{if(i>=16)return;A.set([o.pos[0],o.pos[1],o.pos[2],TYPES[o.type]],i*4);B.set([o.size[0],o.size[1],o.size[2],o.rot*D2R],i*4);
-    const c=hex2lin(o.color);C.set([c[0],c[1],c[2],o.mat],i*4);Dd.set([o.mode,o.blend,...objBound(o.type,o.size)],i*4);E.set([o.tex??1,o.gloss||0,o.through??1,0],i*4);
+    const c=hex2lin(o.color);C.set([c[0],c[1],c[2],o.mat],i*4);Dd.set([o.mode,o.blend,...objBound(o.type,o.size)],i*4);E.set([o.tex??1,o.gloss||0,o.through??1,0],i*4);if(o.cm){packMat(o,i,mats);nCust++;C.set(matLook(o).c,i*4);E[i*4+3]=i+1}
     if(o.mode!==1)maxH=Math.max(maxH,o.pos[1]+Math.max(o.size[0],o.size[1],o.size[2])*1.6+(o.mode===2?o.blend:0))});
   mts.forEach((m,i)=>{if(i<4)M.set([m.x,m.z,m.radius,m.height],i*4)});
   lts.forEach((l,i)=>{if(i>=4)return;LA.set([l.pos[0],l.pos[1],l.pos[2],l.range],i*4);const c=hex2lin(l.color);LB.set([c[0]*l.intensity,c[1]*l.intensity,c[2]*l.intensity,l.size],i*4)});
@@ -2741,7 +2923,7 @@ function packObjects(){
   let th=T.height*sumB;for(const m of mts)th+=m.height*(.8+.5*sumB);th+=hmapMax;
   if(T.gully>0)th+=gullyParams().A*2.2;
   maxH=Math.max(maxH,th)+4;
-  return {A,B,C,D:Dd,E,M,LA,LB,nObj:Math.min(objs.length,16),nMt:Math.min(mts.length,4),nLt:Math.min(lts.length,4),maxH,objs,mts,lts};
+  return {mats,nCust,A,B,C,D:Dd,E,M,LA,LB,nObj:Math.min(objs.length,16),nMt:Math.min(mts.length,4),nLt:Math.min(lts.length,4),maxH,objs,mts,lts};
 }
 // v17: per object, what the shader needs to skip it early: [0] radius of a sphere around pos that holds the whole surface
 // (blend skirts are added in the shader), [1] radius of the sphere that stands in for it in ambient occlusion.
@@ -2763,8 +2945,9 @@ function measureBound(type,[x,y,z]){const g=Math.cbrt(x*y*z),h=Math.sqrt(x*z);
 /* v17 colour bleeding: what each object sends out, as a sphere: rgb = average colour (lava: its glow), w = radius (< 0 lava, 0 none) */
 const GIMAT=[.75,.75,.35,.35,1,1,3.5,0,.8,.55,.6,.5,.85];
 function giObjects(P){const O=P.giO=new Float32Array(64);let c=[0,0,0],n=0,r=0;const L=[];
-  P.objs.slice(0,16).forEach((o,i)=>{const k=GIMAT[o.mat]??.8;if(o.mode===1||!k)return;const R=Math.cbrt(o.size[0]*o.size[1]*o.size[2])*(o.type==='tree'?.6:o.type==='cube'?1.15:o.type==='torus'||o.type==='pyramid'?.7:.95);
-    O.set([...hex2lin(o.color).map(v=>v*k),o.mat===6?-R:R],i*4);L.push([o.pos,R*(o.mat===6?14:6)]);c=add(c,o.pos);n++});
+  P.objs.slice(0,16).forEach((o,i)=>{let k=GIMAT[o.mat]??.8,col=hex2lin(o.color),em=o.mat===6;if(o.cm){const L=matLook(o),e=Math.max(...L.e);em=e>.25;col=em?L.e:L.c;k=em?1:Math.min(k||.8,1)*(1-.6*L.m)}
+    if(o.mode===1||!k)return;const R=Math.cbrt(o.size[0]*o.size[1]*o.size[2])*(o.type==='tree'?.6:o.type==='cube'?1.15:o.type==='torus'||o.type==='pyramid'?.7:.95);
+    O.set([...col.map(v=>v*k),em?-R:R],i*4);L.push([o.pos,R*(em?14:6)]);c=add(c,o.pos);n++});
   if(n)c=mul(c,1/n);for(const [p,q] of L)r=Math.max(r,len(sub(p,c))+q);P.giB=[c[0],c[1],c[2],r]}
 /* v20: the scene clock (waves, caustics, fog banks). It stands still unless played */
 const clock={t:0,play:false};
@@ -2811,6 +2994,7 @@ function setUniforms(p,o){
   gl.activeTexture(gl.TEXTURE9);gl.bindTexture(gl.TEXTURE_3D,cn.done?cdTex:dummy3D);gl.uniform1i(U(p,'uCD'),9);gl.uniform1f(U(p,'uCNOn'),cn.done?1:0);
   /* v18 cloud coverage on unit 10: whenever a window of it exists (also at night, with cloud shadows off, and in helper passes) */
   {const w=cm.raw?cmWin(cm.raw):[0,0,1];gl.activeTexture(gl.TEXTURE10);gl.bindTexture(gl.TEXTURE_2D,cm.raw?cmRaw[cm.cur].t:dummyTex);gl.uniform1i(U(p,'uCRaw'),10);gl.uniform4f(U(p,'uCRawL'),w[0],w[1],1/w[2],cm.raw?1:0)}
+  if(U(p,'uMatT'))bindMats(p);   /* v22 own materials on unit 11: only the twins have it */
   gl.activeTexture(gl.TEXTURE0);
   gl.uniform4fv(U(p,'uMtn'),PK.M);gl.uniform1i(U(p,'uMtnCount'),PK.nMt);gl.uniform1f(U(p,'uMaxH'),PK.maxH);
   const Wt=S.water;gl.uniform1i(U(p,'uWaterOn'),Wt.on?1:0);gl.uniform1f(U(p,'uWaterLevel'),Wt.level);gl.uniform1f(U(p,'uWaves'),Wt.waves);
@@ -4316,8 +4500,8 @@ function storeTile(J,x0,y0,what){
 function updateRender(now,dt){
   const J=rj;if(J.state==='encode')return;
   if(J.state==='wait'){   // let the terrain cache and the shadow map settle first, so tiles match the viewport
-    const ready=(!bakeWanted()||bakeOK)&&shadowReady()&&(!cm.job||P_CMAP.some(off))&&giReady()&&(cloudReady()||!S.sky.cloudVol)&&boot.main();
-    if(!ready&&now-J.tw<8000)return;J.state='run';J.t0=now}
+    const ready=(!bakeWanted()||bakeOK)&&shadowReady()&&(!cm.job||P_CMAP.some(off))&&giReady()&&(cloudReady()||!S.sky.cloudVol)&&boot.main()&&(!PK.nCust||sceneProg(1,bakeOn())===P_SPEC||[2,-1].includes(TWINS.get(plainProg(1,bakeOn()))?.st));
+    if(!ready&&now-J.tw<(PK.nCust&&!twinsReady()?60000:8000))return;J.state='run';J.t0=now}
   // pacing: a fence after each batch of samples. No new work goes out until the GPU has finished the last batch,
   // so it never runs ahead of the page (that is what made long stalls), and the batch size follows how long the
   // GPU actually took: aim for ~25 ms of GPU work per frame
