@@ -48,6 +48,7 @@ window.__labMats=(list,n=24)=>{const R=window.__matT={busy:true,step:''};(async(
       gl.readPixels(0,0,1,1,gl.RGBA,gl.FLOAT,px);return performance.now()-t};0`);
   R.step='building';G('for(const P of [P_LIVEB,P_SCENEB,P_REPRO]){need(P);P.used=true;const T=TWINS.get(P);if(T){need(T);T.used=true}}0');await nap(4000);
   const T=G('[makeTarget(512,320),makeTarget(512,320)]'),out={};list=['Stone',...list,'Stone '];
-  for(const [name,q] of [['live',0],['frame',2],['refine',1]]){R.step=name;const D=list.map(()=>[]);for(let i=0;i<n+2;i++){for(let k=0;k<list.length;k++){__matSet(list[k].trim());const t=__matOne(q,T,i);if(i>1)D[k].push(t)}if(i%2===0)await nap(20);R.step=name+' '+i}
+  for(const [name,q] of [['live',0],['frame',2],['refine',1]]){R.step=name;const D=list.map(()=>[]);for(let i=0;i<n+2;i++){if(i%2===1||i===0)for(let w=0;w<3;w++){__matSet('Stone');__matOne(q,T,w)}   /* the graphics chip clocks down in every pause: wake it first */
+    for(let k=0;k<list.length;k++){__matSet(list[k].trim());const t=__matOne(q,T,i);if(i>1)D[k].push(t)}if(i%2===0)await nap(20);R.step=name+' '+i}
     const med=D.map(a=>a.sort((x,y)=>x-y)[Math.floor(a.length*.4)]);list.forEach((l,k)=>{(out[l]||(out[l]={}))[name]=[+med[k].toFixed(1),((med[k]/med[0]-1)*100).toFixed(1)+' %']})}
   R.out=out;R.busy=false;G('for(const t of [0]);markDirty();0')})().catch(e=>{R.busy=false;R.error=e.message+e.stack});return 'started'};
